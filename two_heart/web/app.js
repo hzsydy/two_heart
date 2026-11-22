@@ -6,7 +6,6 @@ const apiBase = new URL("./api/rooms", location.href);
 const ranks = { 11: "J", 12: "Q", 13: "K", 14: "A" };
 const suits = { s: "♠", h: "♥", c: "♣", d: "♦" };
 const suitKeys = { s: "spades", h: "hearts", c: "clubs", d: "diamonds" };
-const handRowLimit = 15;
 const seatPositions = {
   3: ["south", "north-west", "north-east"],
   4: ["south", "west", "north", "east"],
@@ -494,28 +493,6 @@ function renderHandControls() {
   }
 }
 
-function handRows(cards) {
-  const groups = new Map();
-  for (const card of cards) {
-    if (!groups.has(card.suit)) groups.set(card.suit, []);
-    groups.get(card.suit).push(card);
-  }
-  const rows = [];
-  const ordered = [...groups].map(([suit, cards], order) => ({ suit, cards, order }));
-  ordered.sort((a, b) => b.cards.length - a.cards.length);
-  for (const group of ordered) {
-    let row = rows.find((line) => line.count + group.cards.length <= handRowLimit);
-    if (!row) {
-      row = { count: 0, groups: [] };
-      rows.push(row);
-    }
-    row.count += group.cards.length;
-    row.groups.push(group);
-  }
-  for (const row of rows) row.groups.sort((a, b) => a.order - b.order);
-  return rows.sort((a, b) => a.groups[0].order - b.groups[0].order);
-}
-
 function renderHand() {
   const hasHand = state.hand.length > 0;
   byId("hand-zone").classList.toggle("empty-hand", !hasHand);
@@ -557,30 +534,25 @@ function renderHand() {
   const key = `${locale}:${state.hand.map((card) => card.id)}:${state.received.map((card) => card.id)}`;
   if (key !== handKey) {
     const incoming = new Set(state.received.map((card) => card.id));
-    const offsets = new Map([...rail.children].map((row) => [row.dataset.suit, row.scrollLeft]));
-    const rows = handRows(state.hand).map(({ groups }) => {
-      const row = element("div", "hand-row");
-      row.dataset.suit = groups[0].suit;
-      for (const { suit, cards } of groups) {
-        const group = element("div", "hand-suit");
+    const groups = new Map();
+    for (const card of state.hand) {
+      let group = groups.get(card.suit);
+      if (!group) {
+        group = element("div", "hand-suit");
         group.setAttribute("role", "group");
-        group.setAttribute("aria-label", t(suitKeys[suit]));
-        for (const card of cards) {
-          const node = element("button", "hand-card");
-          node.type = "button";
-          node.dataset.id = card.id;
-          node.setAttribute("aria-label", cardLabel(card));
-          node.classList.toggle("red", redCard(card));
-          node.classList.toggle("received-card", incoming.has(card.id));
-          node.append(cardFace(card));
-          group.append(node);
-        }
-        row.append(group);
+        group.setAttribute("aria-label", t(suitKeys[card.suit]));
+        groups.set(card.suit, group);
       }
-      return row;
-    });
-    rail.replaceChildren(...rows);
-    for (const row of rows) row.scrollLeft = offsets.get(row.dataset.suit) ?? 0;
+      const node = element("button", "hand-card");
+      node.type = "button";
+      node.dataset.id = card.id;
+      node.setAttribute("aria-label", cardLabel(card));
+      node.classList.toggle("red", redCard(card));
+      node.classList.toggle("received-card", incoming.has(card.id));
+      node.append(cardFace(card));
+      group.append(node);
+    }
+    rail.replaceChildren(...groups.values());
     handKey = key;
   }
 }

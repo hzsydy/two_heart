@@ -1,0 +1,18 @@
+[Unit]
+Description=Two Heart online card game
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+WorkingDirectory=/opt/two-heart/current
+ExecStart=/usr/bin/python3 -B -m two_heart.server --host 127.0.0.1 --port 8787
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

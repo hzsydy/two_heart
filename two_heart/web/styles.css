@@ -385,17 +385,23 @@ select {
 .hand-heading p { margin-top: 6px; color: #d4e4d8; }
 .hand-actions, .play-actions { display: flex; align-items: center; gap: 5px; }
 .hand-actions { flex-wrap: wrap; justify-content: flex-end; margin-inline-start: auto; }
-.hand { display: grid; gap: 1px; margin-top: 4px; }
-.hand-row {
+.hand {
   display: flex;
-  min-width: 0;
-  gap: 9px;
-  overflow-x: auto;
-  scrollbar-width: thin;
-  scrollbar-color: #547463 #20362a;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 8px 9px;
+  margin-top: 4px;
   padding: 8px 6px 3px 2px;
 }
-.hand-suit { display: flex; flex: none; }
+.hand-suit {
+  display: flex;
+  flex-wrap: wrap;
+  flex: none;
+  width: max-content;
+  min-width: 0;
+  max-width: 100%;
+  row-gap: 8px;
+}
 .hand-card {
   --lift: 0px;
   position: relative;
