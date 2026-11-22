@@ -294,8 +294,9 @@ input::placeholder { color: #8ea097; }
   position: relative; isolation: isolate; display: grid;
   grid-template-areas: "nw n ne" "w center e" "sw s se";
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  grid-template-rows: repeat(3, minmax(135px, 1fr));
-  min-height: clamp(475px, 46vw, 570px);
+  grid-template-rows: repeat(3, minmax(100px, 1fr));
+  min-height: clamp(340px, 46vw, 570px);
+  min-height: clamp(340px, min(46vw, 58svh), 570px);
   gap: 7px;
   padding: clamp(9px, 1.5vw, 19px);
   border: 1px solid #78a08a6b; border-radius: 14px;
@@ -486,7 +487,11 @@ dialog::backdrop { background: #07100dc7; }
   .room-header { margin-bottom: 11px; }
   .room-actions .button { padding-inline: 9px; }
   .table { padding: 7px; }
-  .felt { min-height: 425px; grid-template-rows: repeat(3, minmax(125px, 1fr)); gap: 5px; }
+  .felt {
+    min-height: clamp(280px, 46svh, 360px);
+    grid-template-rows: repeat(3, minmax(80px, 1fr));
+    gap: 4px; padding: 6px;
+  }
   .table-spot { gap: 4px; }
   .seat { padding: 6px 3px; }
   .seat span, .table-result, .challenge { font-size: .875rem; }
