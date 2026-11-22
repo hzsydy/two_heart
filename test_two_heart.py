@@ -1,0 +1,541 @@
+import json
+import os
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from two_heart.logic.computer import pass_cards as computer_pass, play_cards as computer_play
+from two_heart.logic.game import (
+    CLUB_TWO, DECK, RuleError, card_rank, card_suit, deal_hands, follow_hint, follow_suggestions,
+    trick_result, validate_follow, validate_lead,
+)
+from two_heart.rooms import Player, Room, Rooms
+from two_heart.server import GameServer
+
+
+def cards(suit, *ranks):
+    picked = []
+    for rank in ranks:
+        picked.append(next(
+            card for card in range(len(DECK))
+            if (card_suit(card), card_rank(card)) == (suit, rank) and card not in picked
+        ))
+    return picked
+
+
+class RulesTests(unittest.TestCase):
+    def test_deals_keep_one_club_two_and_all_score_cards(self):
+        for seats, count in enumerate((35, 26, 21, 17, 15), start=3):
+            with self.subTest(seats=seats):
+                hands = deal_hands(seats)
+                dealt = [card for hand in hands for card in hand]
+                self.assertEqual([len(hand) for hand in hands], [count] * seats)
+                self.assertEqual(len(set(dealt)), len(dealt))
+                self.assertEqual([card for card in dealt if card in cards('c', 2, 2)], [CLUB_TWO])
+                self.assertEqual(sum(DECK[card].score for card in dealt), 52)
+
+    def test_same_rank_goes_to_later_player_and_discarded_joker_wins(self):
+        queen, other_queen = cards('s', 12, 12)
+        plays = [
+            {'seat': 0, 'cards': cards('s', 11)},
+            {'seat': 1, 'cards': [queen]},
+            {'seat': 2, 'cards': [other_queen]},
+            {'seat': 3, 'cards': cards('h', 14)},
+        ]
+        self.assertEqual(trick_result(plays), (2, 27))
+        plays[-1]['cards'] = cards('h', 15)
+        self.assertEqual(trick_result(plays), (3, 26))
+
+    def test_single_beats_pair_and_tractor_even_with_a_discard(self):
+        plays = [
+            {'seat': 0, 'cards': cards('s', 14, 14)},
+            {'seat': 1, 'cards': cards('s', 12, 12)},
+            {'seat': 2, 'cards': cards('s', 3, 4)},
+            {'seat': 3, 'cards': cards('s', 5) + cards('h', 2)},
+            {'seat': 4, 'cards': cards('h', 14, 13)},
+        ]
+        self.assertEqual(trick_result(plays), (3, 29))
+
+    def test_follow_requires_suit_and_available_shape(self):
+        lead = cards('s', 3, 3, 4, 4, 6, 6)
+        tractor = cards('s', 9, 9, 10, 10)
+        pair = cards('s', 12, 12)
+        others = cards('s', 5, 14) + cards('h', 2)
+        hand = tractor + pair + others
+        self.assertEqual(set(follow_hint(hand, lead)), set(tractor + pair))
+        validate_follow(hand, tractor + pair, lead)
+        with self.assertRaisesRegex(RuleError, '优先跟出首家'):
+            validate_follow(hand, tractor + [pair[0], others[-1]], lead)
+        with self.assertRaisesRegex(RuleError, '拖拉机和对子'):
+            validate_follow(hand, tractor + others[:2], lead)
+
+    def test_follower_can_split_a_long_tractor_to_fill_other_components(self):
+        lead = cards('s', 3, 3, 4, 4, 6, 6)
+        tractor = cards('s', 8, 8, 9, 9, 10, 10)
+        self.assertEqual(set(follow_hint(tractor + cards('s', 14), lead)), set(tractor))
+        validate_follow(tractor + cards('s', 14), tractor, lead)
+
+    def test_two_pair_tractor_requires_two_separate_pairs_when_no_tractor_is_available(self):
+        lead = cards('s', 3, 3, 4, 4)
+        pairs = cards('s', 8, 8, 10, 10)
+        singles = cards('s', 5, 6)
+        room = Room('AAAAAA', [
+            Player('甲', hand=lead), Player('乙', hand=singles + pairs), Player('丙'),
+        ], 200, phase='play', turn=0, trick_number=2)
+        room.play(0, lead, room.revision)
+
+        hint = room.view(1)['hint']
+        self.assertCountEqual(hint, pairs)
+        with self.assertRaisesRegex(RuleError, '拖拉机和对子'):
+            room.play(1, singles + pairs[:2], room.revision)
+        room.play(1, hint, room.revision)
+
+    def test_follow_incomplete_tractor_uses_a_shorter_tractor_and_a_pair(self):
+        lead = cards('s', 3, 3, 4, 4, 5, 5)
+        tractor = cards('s', 10, 10, 11, 11)
+        pair = cards('s', 7, 7)
+        singles = cards('s', 6, 8, 12, 14)
+        hand = singles + pair + tractor
+
+        self.assertCountEqual(follow_hint(hand, lead), tractor + pair)
+        validate_follow(hand, tractor + pair, lead)
+        with self.assertRaisesRegex(RuleError, '拖拉机和对子'):
+            validate_follow(hand, tractor + singles[:2], lead)
+
+    def test_single_suggestions_use_the_current_high_card_and_skip_equal_ranks(self):
+        hand = cards('s', 3, 9, 9, 14) + cards('s', 11, 11)[1:]
+        plays = [{'cards': cards('s', rank)} for rank in (5, 11)]
+
+        options = follow_suggestions(hand, plays)
+
+        self.assertEqual([card_rank(option[0]) for option in options], [9, 14, 3, 11])
+
+    def test_pair_suggestions_cycle_through_all_legal_pairs(self):
+        lead = cards('s', 9, 9)
+        hand = cards('s', 4, 4, 7, 7, 10, 10, 12, 12, 14)
+
+        options = follow_suggestions(hand, [{'cards': lead}])
+
+        self.assertEqual([list(map(card_rank, option)) for option in options],
+                         [[7, 7], [12, 12], [4, 4], [10, 10]])
+
+    def test_incomplete_pattern_suggestions_choose_lowest_then_highest_singles(self):
+        pair = cards('s', 9, 9)
+        tractor = cards('s', 8, 8, 9, 9)
+        singles = cards('s', 3, 5, 6, 7, 10, 12, 14)
+        fallback_pair = cards('s', 11, 11)
+        cases = (
+            (pair, singles, singles[:2], singles[-2:]),
+            (tractor, singles, singles[:4], singles[-4:]),
+            (tractor, singles + fallback_pair, fallback_pair + singles[:2], fallback_pair + singles[-2:]),
+        )
+        for lead, hand, low, high in cases:
+            with self.subTest(lead=lead, hand=hand):
+                options = follow_suggestions(hand, [{'cards': lead}])
+                self.assertEqual(options[:2], [low, high])
+                self.assertEqual(len(options), len({frozenset(option) for option in options}))
+                for option in options:
+                    validate_follow(hand, option, lead)
+
+    def test_opening_card_and_hearts(self):
+        hearts = cards('h', 2, 15)
+        with self.assertRaisesRegex(RuleError, '红心未破'):
+            validate_lead(hearts + [CLUB_TWO], hearts, False, False)
+        with self.assertRaisesRegex(RuleError, '首墩'):
+            validate_lead(hearts + [CLUB_TWO], hearts, True, True)
+        validate_lead(hearts, hearts, False, False)
+
+    def test_failed_throw_reveals_smaller_part_and_retains_other_cards(self):
+        throw = cards('s', 3, 3, 4, 4, 6, 6)
+        smaller = cards('s', 5, 5)
+        room = Room(
+            'AAAAAA', [Player('甲', hand=throw), Player('乙', hand=smaller), Player('丙')],
+            200, phase='play', turn=0, trick_number=2,
+        )
+        room.play(0, throw, room.revision)
+        forced = room.plays[0]['cards']
+        self.assertEqual(list(map(card_rank, forced)), [6])
+        self.assertEqual(set(room.players[0].hand) | set(forced), set(throw))
+        self.assertEqual(room.challenge['shows'], smaller)
+
+    def test_shooting_and_reaching_the_limit(self):
+        room = Room(
+            'AAAAAA', [Player('甲', score=50), Player('乙', score=2, total=148), Player('丙')],
+            200,
+        )
+        room.finish_round()
+        self.assertEqual(room.shooter, 0)
+        self.assertEqual([player.total for player in room.players], [0, 200, 52])
+        self.assertEqual(room.phase, 'match_end')
+
+    def test_rotation_and_full_deals_for_every_table_size(self):
+        for seats in range(3, 8):
+            room = Room('AAAAAA', [Player(str(seat)) for seat in range(seats)], 9999, capacity=seats)
+            offsets = list(range(1, seats))
+            for number, offset in enumerate(offsets * 2, start=1):
+                with self.subTest(seats=seats, number=number):
+                    room.start(0, 9999)
+                    self.assertEqual((room.round, room.pass_offset), (number, offset))
+                    self.assertEqual(room.view(0)['passOffset'], offset)
+                    self.assertEqual(room.phase, 'pass')
+                    outgoing = [player.hand[:3] for player in room.players]
+                    holder = next(seat for seat, player in enumerate(room.players) if CLUB_TWO in player.hand)
+                    if CLUB_TWO not in outgoing[holder]:
+                        outgoing[holder] = [CLUB_TWO, *outgoing[holder][:2]]
+                    for seat, hand in enumerate(outgoing):
+                        room.submit_pass(seat, hand)
+                    self.assertEqual(room.phase, 'play')
+                    opening, = room.plays
+                    self.assertEqual(opening['seat'], (holder + offset) % seats)
+                    self.assertEqual(opening['cards'], [CLUB_TWO])
+                    self.assertEqual(room.turn, (opening['seat'] + 1) % seats)
+                    self.assertTrue(all(CLUB_TWO not in player.hand for player in room.players))
+                    for seat, player in enumerate(room.players):
+                        source = (seat - offset) % seats
+                        self.assertEqual(room.receive_from(seat), source)
+                        self.assertTrue((set(outgoing[source]) - {CLUB_TWO}).issubset(player.hand))
+                    while room.phase == 'play':
+                        room.play(room.turn, room.hint(room.turn), room.revision)
+                    self.assertEqual(room.phase, 'round_end')
+                    self.assertTrue(all(not player.hand for player in room.players))
+                    self.assertEqual(sum(player.score for player in room.players), 52)
+
+    def test_computer_discards_a_queen_under_the_king(self):
+        queen, ace = cards('s', 12, 14)
+        self.assertEqual(computer_play(
+            [ace, queen, *cards('h', 2)], [{'seat': 0, 'cards': cards('s', 13)}],
+            first=False, hearts_broken=False, last=True,
+        ), [queen])
+
+    def test_computer_leads_another_suit_after_both_opponents_discard(self):
+        ace, low_club = cards('c', 14, 3)
+        diamond = cards('d', 7)
+        spade, queen = cards('s', 2, 12)
+        low_heart, high_heart = cards('h', 2, 14)
+        room = Room('AAAAAA', [
+            Player('电脑', hand=[ace, low_club, *diamond], computer_number=1),
+            Player('甲', hand=[spade, queen, *cards('d', 9)]),
+            Player('乙', hand=[low_heart, high_heart, *cards('d', 10)]),
+        ], 200, phase='play', turn=0, round=1, trick_number=2)
+        room.play(0, [ace], room.revision)
+        room.play(1, [spade], room.revision)
+        room.play(2, [low_heart], room.revision)
+
+        room.advance_computer()
+
+        self.assertEqual(room.plays, [{'seat': 0, 'cards': diamond}])
+
+    def test_computer_counts_suit_exhaustion_even_when_everyone_followed(self):
+        low_club = cards('c', 3)
+        diamond = cards('d', 7)
+        removed = cards('c', 2, 2)[1]
+        played_clubs = [
+            card for card in range(len(DECK))
+            if card_suit(card) == 'c' and card not in low_club and card != removed
+        ]
+        tricks = [
+            [{'seat': seat, 'cards': [card]} for seat, card in enumerate(played_clubs[i:i + 3])]
+            for i in range(0, len(played_clubs), 3)
+        ]
+        self.assertEqual(computer_play(
+            low_club + diamond, [], first=False, hearts_broken=False, last=False, tricks=tricks,
+        ), diamond)
+
+    def test_computers_can_finish_mixed_tables(self):
+        for seats in range(3, 8):
+            with self.subTest(seats=seats):
+                room = Room(
+                    'AAAAAA', [Player('甲')] + [Player(str(seat), computer_number=seat)
+                                              for seat in range(1, seats)], 1,
+                    capacity=seats,
+                )
+                room.start(0, 1)
+                room.submit_pass(0, room.players[0].hand[:3])
+                room.advance_computer()
+                for _ in range(106):
+                    if room.phase != 'play':
+                        break
+                    if room.turn == 0:
+                        room.play(0, room.hint(0), room.revision)
+                    else:
+                        room.advance_computer()
+                self.assertEqual(room.phase, 'match_end')
+                self.assertEqual(sum(player.score for player in room.players), 52)
+
+    def test_lobby_host_transfers_to_a_human(self):
+        rooms = Rooms()
+        room, _ = rooms.create({'name': '甲', 'capacity': 4})
+        room.change_computers(0, add=True)
+        other = rooms.join(room, {'name': '乙'})
+        rooms.leave(room, 0)
+        self.assertEqual(room.seat_for(other.token), 0)
+        rooms.leave(room, 0)
+        self.assertNotIn(room.code, rooms.rooms)
+
+    def test_history_survives_the_next_deal_and_resets_for_a_new_match(self):
+        room = Room('AAAAAA', [Player(str(seat)) for seat in range(3)], 9999)
+        room.start(0, 9999)
+        for seat, player in enumerate(room.players):
+            room.submit_pass(seat, player.hand[:3])
+        while room.phase == 'play':
+            room.play(room.turn, room.hint(room.turn), room.revision)
+        previous = room.history_view()
+        self.assertEqual(len(previous['entries']), 35)
+        self.assertEqual(sum(trick['points'] for trick in previous['entries']), 52)
+        self.assertEqual(previous['entries'][0]['number'], 35)
+        room.start(0, 9999)
+        self.assertEqual(room.history_view(), previous)
+        room.phase = 'match_end'
+        room.start(0, 9999)
+        self.assertEqual(room.history_view()['entries'], [])
+        self.assertGreater(room.history_version, previous['version'])
+        self.assertEqual((room.round, room.pass_offset), (1, 1))
+
+
+class OnlineTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.base = os.environ.get('TWO_HEART_TEST_URL', '').rstrip('/')
+        if cls.base:
+            return
+        server = GameServer(('127.0.0.1', 0), computer_delay=0)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True,
+        )
+        thread.start()
+        cls.addClassCleanup(thread.join)
+        cls.addClassCleanup(server.server_close)
+        cls.addClassCleanup(server.shutdown)
+        cls.base = f'http://127.0.0.1:{server.server_port}'
+
+    def call(self, path, data=None, token=None):
+        headers = {}
+        if token:
+            headers['Authorization'] = f'Bearer {token}'
+        body = None
+        if data is not None:
+            headers['Content-Type'] = 'application/json'
+            body = json.dumps(data).encode()
+        request = Request(self.base + path, headers=headers, data=body)
+        try:
+            response = urlopen(request, timeout=8)
+        except HTTPError as error:
+            response = error
+        with response:
+            result = response.read()
+            if result and response.headers.get_content_type() == 'application/json':
+                result = json.loads(result)
+            return response.status, result
+
+    def test_three_clients_resume_exchange_and_play(self):
+        self.assertEqual(self.call('/healthz'), (200, {'status': 'ok'}))
+        self.assertIn(b'app.js', self.call('/')[1])
+        status, host = self.call('/api/rooms', {'name': '房主', 'limit': 1})
+        self.assertEqual(status, 200)
+        path = '/api/rooms/' + host['state']['code']
+        self.assertEqual(self.call(path)[0], 401)
+        clients = [host['token']]
+        for name in ('玩家乙', '玩家丙'):
+            status, joined = self.call(path + '/join', {'name': name})
+            self.assertEqual(status, 200)
+            clients.append(joined['token'])
+        self.assertEqual(self.call(path + '/start', {}, clients[1])[0], 403)
+        status, started = self.call(path + '/start', {}, clients[0])
+        self.assertEqual((status, started['phase']), (200, 'pass'))
+        self.assertEqual(self.call(path + f"?after={started['revision']}", token=clients[0])[0], 204)
+        views = [self.call(path, token=token)[1] for token in clients]
+        hands = [{card['id'] for card in view['hand']} for view in views]
+        self.assertEqual(len(set.union(*hands)), 105)
+        self.assertTrue(all(set(player) == {'name', 'count', 'passed', 'score', 'total', 'added',
+                                           'computer', 'computerNumber', 'autoplay'}
+                            for player in views[0]['players']))
+        self.assertEqual(self.call(path + '/pass', {'cards': list(hands[1])[:3]}, clients[0])[0], 422)
+        with ThreadPoolExecutor() as pool:
+            pending = [
+                pool.submit(self.call, path + '/pass', {'cards': sorted(hand)[:3]}, token)
+                for token, hand in zip(clients, hands)
+            ]
+            self.assertTrue(all(request.result()[0] == 200 for request in pending))
+        for seat, token in enumerate(clients):
+            resumed = self.call(path, token=token)[1]
+            self.assertEqual(resumed['you'], seat)
+            self.assertEqual(resumed['phase'], 'play')
+            self.assertEqual({card['id'] for card in resumed['received']}, set(sorted(hands[seat - 1])[:3]))
+        view = resumed
+        self.assertEqual([card['id'] for card in view['plays'][0]['cards']], [CLUB_TWO])
+        for _ in range(104):
+            seat = view['turn']
+            view = self.call(path, token=clients[seat])[1]
+            move = {'cards': view['hint'], 'revision': view['revision']}
+            if view['trickNumber'] == 1 and len(view['plays']) == 1:
+                other = clients[(seat + 1) % 3]
+                self.assertEqual(self.call(path + '/play', move, other)[0], 409)
+                self.assertEqual(self.call(path + '/suggest', token=other)[0], 409)
+                status, suggestion = self.call(path + '/suggest', token=clients[seat])
+                self.assertEqual((status, suggestion['turnRevision']), (200, view['turnRevision']))
+                clubs = {card['rank'] for card in view['hand'] if card['suit'] == 'c'}
+                self.assertEqual({card_rank(option[0]) for option in suggestion['options']}, clubs)
+            status, view = self.call(path + '/play', move, clients[seat])
+            self.assertEqual(status, 200, view)
+        self.assertEqual(view['phase'], 'match_end')
+        self.assertEqual(sum(player['score'] for player in view['players']), 52)
+
+    def test_autoplay_passes_and_plays_before_returning_control(self):
+        _, host = self.call('/api/rooms', {'name': '房主'})
+        path = '/api/rooms/' + host['state']['code']
+        tokens = [host['token']]
+        for name in ('玩家乙', '玩家丙'):
+            _, joined = self.call(path + '/join', {'name': name})
+            tokens.append(joined['token'])
+        self.assertEqual(self.call(path + '/start', {}, tokens[0])[0], 200)
+        hands = [[card['id'] for card in self.call(path, token=token)[1]['hand']]
+                 for token in tokens]
+        opening = next(seat for seat, hand in enumerate(hands) if CLUB_TWO in hand)
+        automated = (opening + 1) % len(tokens)
+        token = tokens[automated]
+        for seat, other in enumerate(tokens):
+            if seat != automated:
+                passing = [card for card in hands[seat] if card != CLUB_TWO][:3]
+                self.assertEqual(self.call(path + '/pass', {'cards': passing}, other)[0], 200)
+
+        self.assertEqual(self.call(path + '/autoplay', {'enabled': True})[0], 401)
+        self.assertEqual(self.call(path + '/autoplay', {'enabled': 1}, token)[0], 400)
+        status, view = self.call(path + '/autoplay', {'enabled': True}, token)
+        self.assertEqual(status, 200)
+        self.assertEqual([player['autoplay'] for player in view['players']],
+                         [seat == automated for seat in range(3)])
+        self.assertFalse(view['players'][automated]['computer'])
+        for action in ('pass', 'play'):
+            status, result = self.call(path + '/' + action, {'cards': [CLUB_TWO]}, token)
+            self.assertEqual((status, result['code']), (409, 'autoplayActive'))
+
+        deadline = time.monotonic() + 10
+        while len(view['plays']) < 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+            status, view = self.call(path, token=token)
+            self.assertEqual(status, 200)
+        self.assertEqual(view['passed'], computer_pass(hands[automated]))
+        self.assertEqual([play['seat'] for play in view['plays']], [opening, automated])
+        self.assertEqual([card['id'] for card in view['plays'][0]['cards']], [CLUB_TWO])
+
+        pending = view['revision']
+        status, view = self.call(path + '/autoplay', {'enabled': False}, token)
+        self.assertEqual(status, 200)
+        self.assertFalse(view['players'][automated]['autoplay'])
+        for _ in range(5):
+            seat = view['turn']
+            _, view = self.call(path, token=tokens[seat])
+            status, view = self.call(path + '/play', {
+                'cards': view['hint'], 'revision': pending,
+            }, tokens[seat])
+            self.assertEqual(status, 200, view)
+            if seat == automated:
+                break
+            pending = view['revision']
+        else:
+            self.fail('The player did not get a manual turn after stopping auto-play.')
+
+    def test_solo_game_with_two_computers(self):
+        status, host = self.call('/api/rooms', {'name': '单人测试'})
+        self.assertEqual(status, 200)
+        path = '/api/rooms/' + host['state']['code']
+        token = host['token']
+        self.assertEqual(self.call(path + '/addbot', {})[0], 401)
+        status, room = self.call(path + '/addbot', {}, token)
+        self.assertEqual(status, 200)
+        self.assertEqual([player['computer'] for player in room['players']], [False, True, True])
+        status, room = self.call(path + '/removebot', {}, token)
+        self.assertEqual((status, len(room['players'])), (200, 2))
+        status, room = self.call(path + '/addbot', {}, token)
+        self.assertEqual((status, len(room['players'])), (200, 3))
+        status, room = self.call(path + '/start', {}, token)
+        self.assertEqual((status, room['phase'], room['passOffset']), (200, 'pass', 1))
+        status, room = self.call(path + '/pass', {'cards': [card['id'] for card in room['hand'][:3]]}, token)
+        self.assertEqual(status, 200)
+        deadline = time.monotonic() + 110
+        interval = 0.2 if os.environ.get('TWO_HEART_TEST_URL') else 0.02
+        while room['phase'] in ('pass', 'play') and time.monotonic() < deadline:
+            if room['turn'] == 0:
+                status, room = self.call(path + '/play', {
+                    'cards': room['hint'], 'revision': room['revision'],
+                }, token)
+            else:
+                time.sleep(interval)
+                status, room = self.call(path, token=token)
+            self.assertEqual(status, 200)
+        self.assertEqual(room['phase'], 'round_end')
+        self.assertEqual(sum(player['score'] for player in room['players']), 52)
+        self.assertTrue(all(not player['count'] for player in room['players']))
+        status, room = self.call(path + '/start', {}, token)
+        self.assertEqual((status, room['phase'], room['round'], room['passOffset']), (200, 'pass', 2, 2))
+        status, room = self.call(path + '/pass', {'cards': [card['id'] for card in room['hand'][:3]]}, token)
+        self.assertEqual((status, room['receiveFrom']), (200, 1))
+
+    def test_capacity_and_public_trick_history(self):
+        status, host = self.call('/api/rooms', {'name': '人数测试'})
+        self.assertEqual(status, 200)
+        token = host['token']
+        room = host['state']
+        path = '/api/rooms/' + room['code']
+        self.assertEqual(room['capacity'], 3)
+        for capacity in range(4, 8):
+            status, room = self.call(path + '/capacity', {'capacity': capacity}, token)
+            self.assertEqual((status, room['capacity']), (200, capacity))
+        guests = []
+        for seat in range(1, 4):
+            status, joined = self.call(path + '/join', {'name': f'访客 {seat}'})
+            self.assertEqual(status, 200)
+            guests.append(joined['token'])
+        self.assertEqual(self.call(path + '/capacity', {'capacity': 5}, guests[0])[0], 403)
+        self.assertEqual(self.call(path + '/capacity', {'capacity': 3}, token)[0], 409)
+        for guest in guests:
+            self.assertEqual(self.call(path + '/leave', {}, guest)[0], 204)
+        self.assertEqual(self.call(path + '/start', {'limit': 0, 'fill': True}, token)[0], 400)
+        self.assertEqual(len(self.call(path, token=token)[1]['players']), 1)
+        self.assertEqual(self.call(path + '/start', {}, token)[0], 400)
+        status, room = self.call(path + '/start', {'fill': True}, token)
+        self.assertEqual(status, 200)
+        self.assertEqual((room['capacity'], len(room['players'])), (7, 7))
+        self.assertEqual([player['count'] for player in room['players']], [15] * 7)
+        self.assertEqual((room['phase'], room['passOffset']), ('pass', 1))
+        status, room = self.call(path + '/pass', {'cards': [card['id'] for card in room['hand'][:3]]}, token)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.call(path + '/history')[0], 401)
+        deadline = time.monotonic() + 20
+        while room['lastTrick'] is None and time.monotonic() < deadline:
+            if room['turn'] == 0:
+                status, room = self.call(path + '/play', {
+                    'cards': room['hint'], 'revision': room['revision'],
+                }, token)
+            else:
+                time.sleep(0.02)
+                status, room = self.call(path, token=token)
+            self.assertEqual(status, 200)
+        self.assertIsNotNone(room['lastTrick'])
+        status, history = self.call(path + '/history', token=token)
+        self.assertEqual(status, 200)
+        first = history['entries'][-1]
+        self.assertEqual((first['round'], first['number'], len(first['plays'])), (1, 1, 7))
+        self.assertTrue(all(len(play['cards']) == 1 for play in first['plays']))
+        self.assertGreaterEqual(history['version'], room['historyVersion'])
+
+    def test_localized_error_data_and_bot_names(self):
+        status, host = self.call('/api/rooms', {'name': 'Bot 1', 'capacity': 4})
+        self.assertEqual(status, 200)
+        path = '/api/rooms/' + host['state']['code']
+        token = host['token']
+        status, room = self.call(path + '/addbot', {}, token)
+        self.assertEqual(status, 200)
+        self.assertEqual([player['computerNumber'] for player in room['players']], [None, 2, 3])
+        status, issue = self.call(path + '/join', {'name': 'bOt 2'})
+        self.assertEqual((status, issue['code']), (409, 'nameTaken'))
+        status, issue = self.call(path + '/start', {}, token)
+        self.assertEqual((status, issue['code'], issue['values']), (400, 'morePlayers', {'count': 1}))
+        self.assertTrue(issue['error'])
+
+
+if __name__ == '__main__':
+    unittest.main()

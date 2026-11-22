@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101c18">
+  <meta name="description" content="和朋友同桌打双副红心，3 至 7 人在线游玩。">
+  <title>双副红心 · 联机牌桌</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./i18n.js" defer></script>
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <header class="site-header layout">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">♥</span><span data-i18n="gameName">双副红心</span></div>
+    <div class="header-actions">
+      <select id="language" data-i18n-label="language" aria-label="语言">
+        <option value="zh" lang="zh-CN">中文</option>
+        <option value="en" lang="en">English</option>
+      </select>
+      <button type="button" id="open-rules" class="button quiet" data-i18n="rules">游戏规则</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section id="home" class="home">
+      <div class="intro">
+        <div class="card-fan" aria-hidden="true">
+          <div class="fan-card fan-spade"><span>Q<small>♠</small></span><strong>♠</strong></div>
+          <div class="fan-card fan-diamond red"><span>2<small>♦</small></span><strong>♦</strong></div>
+          <div class="fan-card fan-heart red"><span>A<small>♥</small></span><strong>♥</strong></div>
+        </div>
+        <div class="intro-copy">
+          <p class="eyebrow"><span aria-hidden="true">♠</span> <span data-i18n="introPlayers">双副牌 · 3–7 人联机</span></p>
+          <h1 data-i18n="gameName">双副红心</h1>
+          <p class="intro-description" data-i18n="introDescription">红心计分，黑桃 Q 值 13 分。每一墩都要想办法避开分牌。</p>
+        </div>
+      </div>
+      <div class="entry">
+        <div class="entry-title">
+          <h2 id="entry-heading">入座</h2>
+          <p id="entry-description">和朋友联机，也可以加入电脑玩家。</p>
+        </div>
+        <form id="entry-form" novalidate>
+          <label for="nickname" data-i18n="nickname">你的昵称</label>
+          <input id="nickname" name="nickname" placeholder="输入昵称" data-i18n-placeholder="nicknamePlaceholder" maxlength="16" autocomplete="nickname" required>
+          <button type="submit" id="create-room" name="entry" value="create" class="button primary wide" data-i18n="create">创建房间</button>
+          <div id="entry-divider" class="divider"><span data-i18n="orJoin">或加入已有房间</span></div>
+          <label for="room-code" data-i18n="roomCode">房间码</label>
+          <div class="join-field">
+            <input id="room-code" name="room" placeholder="6 位房间码" data-i18n-placeholder="roomCodePlaceholder" maxlength="6" autocomplete="off" autocapitalize="characters" spellcheck="false">
+            <button type="submit" id="join-room" name="entry" value="join" class="button secondary" data-i18n="join">加入</button>
+          </div>
+          <p id="entry-error" class="error" role="alert" hidden></p>
+        </form>
+        <button type="button" id="clear-invite" class="button quiet" data-i18n="home" hidden>返回大厅</button>
+        <button type="button" id="resume-room" class="button quiet" hidden></button>
+      </div>
+    </section>
+
+    <section id="room" class="room" hidden aria-label="牌桌" data-i18n-label="table">
+      <div class="room-header">
+        <div>
+          <p class="eyebrow" id="room-kicker">联机牌桌</p>
+          <h1><span data-i18n="room">房间</span> <span id="room-title"></span></h1>
+        </div>
+        <div class="room-actions">
+          <span class="connection" id="connection" role="status">已连接</span>
+          <button type="button" class="button secondary" id="invite">复制邀请</button>
+          <button type="button" class="button quiet" id="leave">返回大厅</button>
+        </div>
+      </div>
+      <div id="invite-fallback" class="invite-fallback" hidden>
+        <label for="invite-url" data-i18n="inviteLink">邀请链接</label>
+        <input id="invite-url" type="text" readonly>
+      </div>
+      <div class="room-grid">
+        <details id="game-history" class="history-panel">
+          <summary data-i18n="history">游戏记录</summary>
+          <div id="history-content" class="history-content" aria-label="已结束的墩" data-i18n-label="completedTricks"></div>
+        </details>
+        <section class="table" aria-label="桌面" data-i18n-label="board">
+          <div class="felt">
+            <div id="seats" class="seats"></div>
+            <div id="lobby-center" class="table-vacant">
+              <span class="table-suit" aria-hidden="true">♥</span>
+              <h2 id="table-title"></h2>
+              <p id="table-description"></p>
+            </div>
+            <div id="trick-center" class="trick" hidden>
+              <div class="trick-heading">
+                <h2 id="trick-title"></h2>
+                <span id="heart-state" class="heart-state"></span>
+              </div>
+              <p id="trick-result" class="table-result" hidden></p>
+              <p id="challenge" class="challenge" hidden></p>
+            </div>
+          </div>
+        </section>
+        <aside class="sidebar">
+          <section class="score-panel" aria-labelledby="score-title">
+            <div class="panel-heading">
+              <h2 id="score-title" data-i18n="score">记分板</h2><span id="limit-label"></span>
+            </div>
+            <table class="score-table">
+              <thead><tr><th scope="col" data-i18n="player">玩家</th><th scope="col" id="round-column">本局</th><th scope="col" data-i18n="total">总分</th></tr></thead>
+              <tbody id="scores"></tbody>
+            </table>
+          </section>
+          <form id="start-form" class="settings" hidden novalidate>
+            <div id="capacity-field">
+              <label for="seat-capacity" data-i18n="capacity">牌桌人数</label>
+              <select id="seat-capacity">
+                <option value="3">3 人</option>
+                <option value="4">4 人</option>
+                <option value="5">5 人</option>
+                <option value="6">6 人</option>
+                <option value="7">7 人</option>
+              </select>
+            </div>
+            <div id="computer-actions" class="computer-actions" hidden>
+              <button type="button" id="add-computer" class="button secondary">加入电脑</button>
+              <button type="button" id="remove-computer" class="button quiet" data-i18n="removeBot" hidden>移除电脑</button>
+            </div>
+            <p id="next-pass" class="next-pass"></p>
+            <div id="limit-field">
+              <label for="score-limit" data-i18n="scoreLimit">结束分数</label>
+              <input id="score-limit" type="number" value="200" min="1" max="9999" step="1" required>
+            </div>
+            <button class="button primary wide" type="submit" id="start-game">发牌</button>
+          </form>
+        </aside>
+      </div>
+      <section class="hand-zone" id="hand-zone" aria-labelledby="hand-title">
+        <div class="hand-heading">
+          <div id="hand-details" hidden>
+            <h2 id="hand-title"><span data-i18n="hand">我的手牌</span> <span id="hand-count"></span></h2>
+            <p id="turn-prompt" aria-live="polite"></p>
+          </div>
+          <div class="hand-actions">
+            <button type="button" class="button quiet" id="suggest" data-i18n="suggest" hidden>选一组可出的牌</button>
+            <div class="play-actions">
+              <button type="button" class="button primary" id="play" hidden disabled>出牌</button>
+              <button type="button" class="button secondary" id="autoplay">托管</button>
+            </div>
+          </div>
+        </div>
+        <div id="hand" class="hand" hidden></div>
+        <p id="received" class="received" hidden></p>
+      </section>
+      <p id="room-error" class="error room-error" role="alert" hidden></p>
+    </section>
+  </main>
+
+  <dialog id="rules" aria-labelledby="rules-title">
+    <div class="dialog-heading">
+      <h2 id="rules-title" data-i18n="rules">游戏规则</h2>
+      <form method="dialog"><button class="button quiet" type="submit" data-i18n="close" autofocus>关闭</button></form>
+    </div>
+    <dl class="rules-list">
+      <dt data-i18n="rulesDealTitle">发牌与换牌</dt>
+      <dd data-i18n="rulesDeal"></dd>
+      <dt data-i18n="rulesFollowTitle">领牌与跟牌</dt>
+      <dd data-i18n="rulesFollow"></dd>
+      <dt data-i18n="rulesRanksTitle">比牌与红心破门</dt>
+      <dd data-i18n="rulesRanks"></dd>
+      <dt data-i18n="rulesThrowTitle">甩牌</dt>
+      <dd data-i18n="rulesThrow"></dd>
+      <dt data-i18n="rulesScoreTitle">计分</dt>
+      <dd data-i18n="rulesScore"></dd>
+    </dl>
+  </dialog>
+</body>
+</html>

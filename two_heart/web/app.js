@@ -1,0 +1,810 @@
+"use strict";
+
+const byId = (id) => document.getElementById(id);
+const roomPattern = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/;
+const apiBase = new URL("./api/rooms", location.href);
+const ranks = { 11: "J", 12: "Q", 13: "K", 14: "A" };
+const suits = { s: "♠", h: "♥", c: "♣", d: "♦" };
+const suitKeys = { s: "spades", h: "hearts", c: "clubs", d: "diamonds" };
+const handRowLimit = 15;
+const seatPositions = {
+  3: ["south", "north-west", "north-east"],
+  4: ["south", "west", "north", "east"],
+  5: ["south", "west", "north-west", "north-east", "east"],
+  6: ["south", "south-west", "north-west", "north", "north-east", "south-east"],
+  7: ["south", "south-west", "west", "north-west", "north-east", "east", "south-east"],
+};
+
+let session;
+let state;
+let pollTimer;
+let busy = false;
+let entryBusy = false;
+let settingsKey = "";
+let handKey = "";
+let selected = new Set();
+let manualTurn;
+let historyVersion = null;
+let historyFlight;
+let historyEntries;
+let invitedRoom = "";
+let connected = true;
+let inviteCopied = false;
+const shownErrors = new Map();
+
+function element(tag, className, content) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (content !== undefined) node.textContent = content;
+  return node;
+}
+
+function showError(id, issue = null) {
+  const node = byId(id);
+  if (typeof issue === "string") issue = { code: issue };
+  if (issue) shownErrors.set(id, issue);
+  else shownErrors.delete(id);
+  node.textContent = issue ? t(issue.code, issue.values, issue.message || t("serviceUnavailable")) : "";
+  node.hidden = !issue;
+}
+
+function roomLink(code) {
+  const url = new URL(location.pathname, location.origin);
+  if (code) url.searchParams.set("room", code);
+  return url;
+}
+
+function storedSession(code) {
+  return sessionStorage.getItem(`two-heart:${code}`);
+}
+
+function forgetSession(code) {
+  sessionStorage.removeItem(`two-heart:${code}`);
+  if (sessionStorage.getItem("two-heart:last-room") === code) {
+    sessionStorage.removeItem("two-heart:last-room");
+  }
+}
+
+function renderEntry() {
+  const code = invitedRoom;
+  byId("entry-heading").textContent = t(code ? "joinTitle" : "entry");
+  byId("entry-description").textContent = code ? t("invited", { code }) : t("entryDescription");
+  byId("create-room").hidden = Boolean(code);
+  byId("entry-divider").hidden = Boolean(code);
+  byId("clear-invite").hidden = !code;
+  const lastRoom = sessionStorage.getItem("two-heart:last-room");
+  byId("resume-room").hidden = !lastRoom || !storedSession(lastRoom) || lastRoom === code;
+  byId("resume-room").textContent = t("resume", { code: lastRoom || "" });
+}
+
+function showHome(code = "", issue = null) {
+  clearTimeout(pollTimer);
+  session = undefined;
+  state = undefined;
+  busy = false;
+  byId("room").hidden = true;
+  byId("home").hidden = false;
+  byId("room-code").value = code;
+  invitedRoom = code;
+  byId("nickname").value = sessionStorage.getItem("two-heart:nickname") || "";
+  renderEntry();
+  showError("entry-error", issue);
+  history.replaceState(null, "", roomLink(code));
+}
+
+async function request(suffix = "", options = {}) {
+  const headers = new Headers();
+  if (options.token) headers.set("Authorization", `Bearer ${options.token}`);
+  if (options.data !== undefined) headers.set("Content-Type", "application/json");
+  let response;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    response = await fetch(`${apiBase}${suffix}`, {
+      method: options.data === undefined ? "GET" : "POST",
+      headers,
+      body: options.data === undefined ? undefined : JSON.stringify(options.data),
+      cache: "no-store",
+      signal: controller.signal,
+    });
+  } catch {
+    throw Object.assign(new Error(t("connectionLost")), { code: "connectionLost" });
+  } finally {
+    clearTimeout(timeout);
+  }
+  if (response.status === 204) return null;
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw Object.assign(new Error(data.error || t("serviceUnavailable")), {
+      status: response.status,
+      code: data.code || "serviceUnavailable",
+      values: data.values ?? {},
+    });
+  }
+  return data;
+}
+
+function connectionStatus(online) {
+  connected = online;
+  const indicator = byId("connection");
+  const text = t(online ? "online" : "reconnecting");
+  if (indicator.textContent !== text) indicator.textContent = text;
+  indicator.classList.toggle("offline", !online);
+}
+
+function acceptState(next) {
+  if (!next || next.code !== session?.code || (state && next.revision <= state.revision)) return;
+  const sameTurn = next.turnRevision === state?.turnRevision;
+  const hand = new Set(next.hand.map((card) => card.id));
+  selected = next.phase === state?.phase && !next.players[next.you].autoplay
+    && (next.phase !== "play" || sameTurn)
+    ? new Set([...selected].filter((id) => hand.has(id)))
+    : new Set();
+  if (next.phase === "pass" && next.passed) selected = new Set(next.passed);
+  state = next;
+  if (state.phase !== "play" || !canSelect()) {
+    manualTurn = undefined;
+  } else if (!manualTurn || !sameTurn) {
+    const lead = state.plays[0]?.cards ?? [];
+    const suited = state.hand.filter((card) => card.suit === lead[0]?.suit);
+    const discards = Math.max(0, lead.length - suited.length);
+    const locked = new Set(discards ? suited.map((card) => card.id) : []);
+    manualTurn = { discards, locked, index: 0, options: null, loading: false };
+    for (const id of locked) selected.add(id);
+  }
+  renderRoom();
+}
+
+async function poll(current) {
+  if (current !== session) return;
+  let delay = document.hidden ? 2500 : 800;
+  try {
+    const after = state ? `?after=${state.revision}` : "";
+    const next = await request(`/${current.code}${after}`, { token: current.token });
+    if (session !== current) return;
+    connectionStatus(true);
+    acceptState(next);
+  } catch (error) {
+    if (session !== current) return;
+    if (error.status === 401 || error.status === 404) {
+      forgetSession(current.code);
+      showHome("", error);
+      return;
+    }
+    delay = 2000;
+    connectionStatus(false);
+    if (!state) showError("entry-error", "reconnectingRoom");
+  }
+  pollTimer = setTimeout(() => poll(current), delay);
+}
+
+function openRoom(code, token, initial) {
+  clearTimeout(pollTimer);
+  session = { code, token };
+  sessionStorage.setItem(`two-heart:${code}`, token);
+  sessionStorage.setItem("two-heart:last-room", code);
+  history.replaceState(null, "", roomLink(code));
+  state = undefined;
+  settingsKey = "";
+  handKey = "";
+  selected = new Set();
+  manualTurn = undefined;
+  historyVersion = null;
+  historyFlight = undefined;
+  historyEntries = undefined;
+  byId("history-content").replaceChildren();
+  inviteCopied = false;
+  connectionStatus(true);
+  byId("invite-fallback").hidden = true;
+  showError("room-error");
+  acceptState(initial);
+  if (initial) pollTimer = setTimeout(() => poll(session), 800);
+  else poll(session);
+}
+
+function rankText(card) {
+  return String(ranks[card.rank] ?? card.rank);
+}
+
+function redCard(card) {
+  return card.suit === "d" || (card.suit === "h" && card.rank !== 15);
+}
+
+function passDirection(offset, capacity) {
+  const right = capacity - offset;
+  if (offset === right) return t("acrossPass");
+  return offset < right ? t("leftPass", { count: offset }) : t("rightPass", { count: right });
+}
+
+function passDescription(offset, capacity) {
+  return t("passDescription", { direction: passDirection(offset, capacity) });
+}
+
+function playerName(player) {
+  return player.computer ? t("botName", { number: player.computerNumber }) : player.name;
+}
+
+function cardLabel(card) {
+  if (card.rank > 14) return t(card.rank === 15 ? "smallJoker" : "bigJoker");
+  return t("namedCard", { suit: t(suitKeys[card.suit]), rank: rankText(card) });
+}
+
+function cardFace(card) {
+  const face = element("span", "card-face");
+  face.classList.toggle("joker-face", card.rank > 14);
+  if (card.rank > 14) {
+    const hat = element("span", "jester-hat");
+    hat.setAttribute("aria-hidden", "true");
+    face.append(hat);
+    face.setAttribute("role", "img");
+    face.setAttribute("aria-label", cardLabel(card));
+    face.title = cardLabel(card);
+  } else {
+    face.textContent = `${suits[card.suit]}${rankText(card)}`;
+  }
+  return face;
+}
+
+function inlineCard(card) {
+  const face = cardFace(card);
+  if (card.rank > 14) {
+    face.classList.add("joker-chip");
+    face.classList.toggle("red", redCard(card));
+  } else {
+    face.classList.toggle("inline-card-red", redCard(card));
+  }
+  return face;
+}
+
+function inlineCards(cards) {
+  const list = element("span", "inline-cards");
+  list.append(...cards.map(inlineCard));
+  return list;
+}
+
+function localizedParts(key, values) {
+  return t(key).split(/\{(\w+)\}/g).map((part, index) => index % 2 ? values[part] ?? "" : part);
+}
+
+function renderSeats(plays = [], winner = null) {
+  const bySeat = new Map(plays.map((play) => [play.seat, play.cards]));
+  const seats = seatPositions[state.capacity].map((position, offset) => {
+    const seat = (state.you + offset) % state.capacity;
+    const player = state.players[seat];
+    const spot = element("div", `table-spot ${position}`);
+    const item = element("div", "seat");
+    item.classList.toggle("active", seat === state.turn);
+    item.classList.toggle("seat-empty", !player);
+    const name = player ? playerName(player) : t("emptySeat");
+    const title = element("strong", "", name);
+    title.title = title.textContent;
+    item.append(title);
+    spot.append(item);
+    if (!player) return spot;
+    const roles = [seat === state.you ? t("you") : "", seat === 0 ? t("host") : ""].filter(Boolean);
+    if (player.autoplay) roles.push(t("autoplayOn"));
+    if (state.phase === "pass") roles.push(t(player.passed ? "passed" : "passing"));
+    if (state.phase === "play") {
+      const turn = t(player.computer || player.autoplay ? "thinking" : "playing");
+      roles.push(seat === state.turn ? turn : t("cardCount", { count: player.count }));
+    }
+    item.append(element("span", "", roles.join(" · ") || t("seated")));
+    const cards = bySeat.get(seat);
+    if (cards) {
+      const pile = element("div", "play-cards");
+      pile.classList.toggle("winner", seat === winner);
+      pile.setAttribute("role", "group");
+      pile.setAttribute("aria-label", t("playedBy", { name }));
+      for (const card of cards) {
+        const face = cardFace(card);
+        face.classList.add("small-card");
+        face.classList.toggle("red", redCard(card));
+        pile.append(face);
+      }
+      spot.append(pile);
+    }
+    return spot;
+  });
+  byId("seats").replaceChildren(...seats);
+}
+
+function renderScore() {
+  const settled = ["round_end", "match_end"].includes(state.phase);
+  const finished = state.phase === "match_end";
+  const low = Math.min(...state.players.map((player) => player.total));
+  byId("round-column").textContent = t(settled ? "dealAdded" : "dealScore");
+  byId("limit-label").textContent = t("endsAt", { limit: state.limit });
+  const rows = state.players.map((player, seat) => {
+    const row = element("tr", seat === state.you ? "mine" : "");
+    const name = element("td", "", playerName(player));
+    if (seat === state.you) name.append(element("small", "", t("you")));
+    const lost = finished && player.total >= state.limit;
+    const total = element("td", lost ? "lost" : finished && player.total === low ? "winner" : "", player.total);
+    if (lost) total.append(element("small", "", t("lost")));
+    row.append(name, element("td", "", settled ? player.added : player.score), total);
+    return row;
+  });
+  byId("scores").replaceChildren(...rows);
+}
+
+function renderSettings() {
+  const form = byId("start-form");
+  form.hidden = state.you !== 0 || !["lobby", "round_end", "match_end"].includes(state.phase);
+  if (form.hidden) return;
+  const key = `${state.code}:${state.phase}:${state.round}:${state.you}`;
+  const limit = byId("score-limit");
+  const capacity = byId("seat-capacity");
+  if (key !== settingsKey) {
+    limit.value = state.limit;
+    settingsKey = key;
+  }
+  const upcoming = state.phase === "round_end" ? state.round + 1 : 1;
+  const nextOffset = (upcoming - 1) % (state.capacity - 1) + 1;
+  byId("next-pass").textContent = t("passPreview", {
+    number: upcoming, description: passDescription(nextOffset, state.capacity),
+  });
+  byId("limit-field").hidden = state.phase === "round_end";
+  limit.disabled = state.phase === "round_end";
+  const lobby = state.phase === "lobby";
+  byId("capacity-field").hidden = !lobby;
+  byId("computer-actions").hidden = !lobby;
+  const humans = state.players.filter((player) => !player.computer).length;
+  for (const option of capacity.options) option.disabled = Number(option.value) < humans;
+  capacity.disabled = busy;
+  if (!busy) capacity.value = state.capacity;
+  const empty = state.capacity - state.players.length;
+  const add = byId("add-computer");
+  add.textContent = state.players.length === 1 ? t("addBots", { count: 2 }) : t("addBot");
+  add.disabled = busy || !empty;
+  const remove = byId("remove-computer");
+  remove.hidden = !state.players.some((player) => player.computer);
+  remove.disabled = busy;
+  const start = byId("start-game");
+  start.textContent = {
+    lobby: empty ? t("fillDeal", { count: empty }) : t("deal"),
+    round_end: t("nextDeal"), match_end: t("newMatch"),
+  }[state.phase];
+  start.disabled = busy;
+}
+
+function renderTable() {
+  const waiting = state.phase === "lobby" || state.phase === "pass";
+  byId("lobby-center").hidden = !waiting;
+  byId("trick-center").hidden = waiting;
+  if (waiting) {
+    renderSeats();
+    const count = state.players.length;
+    const submitted = state.players.filter((player) => player.passed).length;
+    byId("table-title").textContent = state.phase === "lobby"
+      ? t("occupancy", { count, capacity: state.capacity })
+      : passDescription(state.passOffset, state.capacity);
+    byId("table-description").textContent = state.phase === "lobby"
+      ? count < state.capacity ? t("openSeats", { count: state.capacity - count }) : t("waitForHost")
+      : t("passProgress", { ready: submitted, count });
+    return;
+  }
+  const finished = state.phase === "match_end";
+  const settled = state.phase === "round_end" || finished;
+  const last = !state.plays.length ? state.lastTrick : null;
+  renderSeats(last?.plays || state.plays, last?.winner);
+  byId("trick-title").textContent = t(
+    finished ? "matchEnd" : settled ? "dealEnd" : "trickNumber", { number: last?.number ?? state.trickNumber },
+  );
+  const heartState = byId("heart-state");
+  heartState.textContent = t(state.heartsBroken ? "heartsBroken" : "heartsClosed");
+  heartState.classList.toggle("broken", state.heartsBroken);
+  const result = byId("trick-result");
+  result.hidden = !last;
+  let summary = last ? t("trickWinner", { name: playerName(state.players[last.winner]), points: last.points }) : "";
+  if (settled && state.shooter !== null) summary = t("shotMoon", { name: playerName(state.players[state.shooter]) });
+  result.textContent = summary;
+  const challenge = byId("challenge");
+  challenge.hidden = !state.challenge;
+  if (state.challenge) {
+    const { seat, by, shows, forced } = state.challenge;
+    challenge.replaceChildren(...localizedParts("throwFailed", {
+      name: playerName(state.players[seat]), challenger: playerName(state.players[by]),
+      shown: inlineCards(shows), forced: inlineCards([forced]),
+    }));
+  }
+}
+
+function renderHistory(entries) {
+  historyEntries = entries;
+  const content = byId("history-content");
+  if (!entries.length) {
+    content.replaceChildren(element("p", "history-note", t("noHistory")));
+    return;
+  }
+  const records = entries.map((entry) => {
+    const item = element("article", "history-entry");
+    item.append(
+      element("h3", "", t("historyTrick", { deal: entry.round, trick: entry.number })),
+      element("p", "history-result", t("trickWinner", { name: playerName(state.players[entry.winner]), points: entry.points })),
+    );
+    for (const play of entry.plays) {
+      const row = element("div", "history-play");
+      const cards = element("span", "history-cards");
+      cards.append(...play.cards.map(inlineCard));
+      row.append(element("span", "", playerName(state.players[play.seat])), cards);
+      item.append(row);
+    }
+    return item;
+  });
+  if (entries.length === 100) records.unshift(element("p", "history-note", t("historyLimit")));
+  const offset = content.scrollTop;
+  const height = content.scrollHeight;
+  content.replaceChildren(...records);
+  if (offset > 0) content.scrollTop = offset + content.scrollHeight - height;
+}
+
+async function refreshHistory() {
+  if (!state || !byId("game-history").open || historyFlight || historyVersion === state.historyVersion) return;
+  if (!state.historyVersion) {
+    historyVersion = state.historyVersion;
+    renderHistory([]);
+    return;
+  }
+  const current = session;
+  historyFlight = current;
+  try {
+    const data = await request(`/${current.code}/history`, { token: current.token });
+    if (current !== session) return;
+    renderHistory(data.entries);
+    historyVersion = data.version;
+  } catch {
+    if (current === session) {
+      byId("history-content").replaceChildren(element("p", "history-note", t("historyError")));
+    }
+    return;
+  } finally {
+    if (historyFlight === current) historyFlight = undefined;
+  }
+  if (state.historyVersion > historyVersion) refreshHistory();
+}
+
+function canSelect() {
+  if (state.players[state.you].autoplay) return false;
+  return (state.phase === "pass" && !state.passed) || (state.phase === "play" && state.turn === state.you);
+}
+
+function renderHandControls() {
+  const passing = state.phase === "pass";
+  const active = canSelect();
+  const count = selected.size;
+  const needed = passing ? 3 : state.plays[0]?.cards.length;
+  const play = byId("play");
+  const autoplay = byId("autoplay");
+  autoplay.textContent = t(state.players[state.you].autoplay ? "cancelAutoplay" : "autoplay");
+  autoplay.disabled = busy;
+  byId("suggest").hidden = !manualTurn || manualTurn.discards > 0 || !state.hint.length;
+  byId("suggest").disabled = busy || Boolean(manualTurn?.loading);
+  play.hidden = !state.hand.length;
+  play.textContent = passing ? t("confirmPass", { count }) : count
+    ? t("playCards", { cards: t("cardCount", { count }) }) : t("play");
+  play.disabled = busy || !active || !count || (needed !== undefined && count !== needed);
+  for (const card of byId("hand").querySelectorAll(".hand-card")) {
+    const id = Number(card.dataset.id);
+    const pressed = selected.has(id);
+    const locked = Boolean(manualTurn?.locked.has(id));
+    card.classList.toggle("selected", pressed);
+    card.classList.toggle("locked", locked);
+    card.setAttribute("aria-pressed", String(pressed));
+    card.disabled = !active || locked;
+  }
+}
+
+function handRows(cards) {
+  const groups = new Map();
+  for (const card of cards) {
+    if (!groups.has(card.suit)) groups.set(card.suit, []);
+    groups.get(card.suit).push(card);
+  }
+  const rows = [];
+  const ordered = [...groups].map(([suit, cards], order) => ({ suit, cards, order }));
+  ordered.sort((a, b) => b.cards.length - a.cards.length);
+  for (const group of ordered) {
+    let row = rows.find((line) => line.count + group.cards.length <= handRowLimit);
+    if (!row) {
+      row = { count: 0, groups: [] };
+      rows.push(row);
+    }
+    row.count += group.cards.length;
+    row.groups.push(group);
+  }
+  for (const row of rows) row.groups.sort((a, b) => a.order - b.order);
+  return rows.sort((a, b) => a.groups[0].order - b.groups[0].order);
+}
+
+function renderHand() {
+  const hasHand = state.hand.length > 0;
+  byId("hand-zone").classList.toggle("empty-hand", !hasHand);
+  byId("hand-details").hidden = !hasHand;
+  byId("hand-count").textContent = hasHand ? t("cardCount", { count: state.hand.length }) : "";
+  const rail = byId("hand");
+  rail.hidden = !hasHand;
+  const received = byId("received");
+  received.hidden = !hasHand || !state.received.length;
+  if (!hasHand) return;
+  const lead = state.plays[0]?.cards;
+  let prompt;
+  const autoplay = state.players[state.you].autoplay;
+  if (state.phase === "pass" && autoplay && !state.passed) {
+    prompt = t("autoplayPassing");
+  } else if (state.phase === "pass") {
+    const receiver = state.players[(state.you + state.passOffset) % state.capacity];
+    const direction = passDirection(state.passOffset, state.capacity);
+    prompt = state.passed ? t("passedWaiting") : t("passTo", { name: playerName(receiver), direction });
+  } else if (state.turn !== state.you) {
+    prompt = t("someoneTurn", { name: playerName(state.players[state.turn]) });
+  } else if (autoplay) {
+    prompt = t("autoplayPlaying");
+  } else if (manualTurn?.discards) {
+    const cards = t("cardCount", { count: manualTurn.discards });
+    prompt = t(manualTurn.locked.size ? "lockedFollowTurn" : "discardTurn", { cards });
+  } else if (lead) {
+    prompt = t("followTurn", { suit: t(suitKeys[lead[0].suit]), cards: t("cardCount", { count: lead.length }) });
+  } else {
+    prompt = t("leadTurn");
+  }
+  const turnPrompt = byId("turn-prompt");
+  if (turnPrompt.textContent !== prompt) turnPrompt.textContent = prompt;
+  if (state.received.length) {
+    received.replaceChildren(...localizedParts("received", {
+      name: playerName(state.players[state.receiveFrom]), cards: inlineCards(state.received),
+    }));
+  }
+  const key = `${locale}:${state.hand.map((card) => card.id)}:${state.received.map((card) => card.id)}`;
+  if (key !== handKey) {
+    const incoming = new Set(state.received.map((card) => card.id));
+    const offsets = new Map([...rail.children].map((row) => [row.dataset.suit, row.scrollLeft]));
+    const rows = handRows(state.hand).map(({ groups }) => {
+      const row = element("div", "hand-row");
+      row.dataset.suit = groups[0].suit;
+      for (const { suit, cards } of groups) {
+        const group = element("div", "hand-suit");
+        group.setAttribute("role", "group");
+        group.setAttribute("aria-label", t(suitKeys[suit]));
+        for (const card of cards) {
+          const node = element("button", "hand-card");
+          node.type = "button";
+          node.dataset.id = card.id;
+          node.setAttribute("aria-label", cardLabel(card));
+          node.classList.toggle("red", redCard(card));
+          node.classList.toggle("received-card", incoming.has(card.id));
+          node.append(cardFace(card));
+          group.append(node);
+        }
+        row.append(group);
+      }
+      return row;
+    });
+    rail.replaceChildren(...rows);
+    for (const row of rows) row.scrollLeft = offsets.get(row.dataset.suit) ?? 0;
+    handKey = key;
+  }
+}
+
+function renderRoomActions() {
+  const leave = byId("leave");
+  leave.textContent = t(state.phase === "lobby" ? "leave" : "home");
+  leave.disabled = busy;
+  byId("invite").textContent = t(inviteCopied ? "copied" : "copyInvite");
+}
+
+function renderRoom() {
+  byId("home").hidden = true;
+  byId("room").hidden = false;
+  byId("room").classList.toggle("lobby", state.phase === "lobby");
+  byId("room-title").textContent = state.code;
+  byId("room-kicker").textContent = t(state.round ? "dealNumber" : "onlineTable", { number: state.round });
+  renderRoomActions();
+  renderScore();
+  renderSettings();
+  renderTable();
+  renderHand();
+  renderHandControls();
+  refreshHistory();
+}
+
+function renderLanguage() {
+  translateDocument();
+  renderEntry();
+  connectionStatus(connected);
+  for (const option of byId("seat-capacity").options) {
+    option.textContent = t("capacityOption", { count: Number(option.value) });
+  }
+  if (state) {
+    if (historyEntries) renderHistory(historyEntries);
+    renderRoom();
+  }
+  for (const [id, issue] of shownErrors) showError(id, issue);
+}
+
+async function action(name, data, onSuccess) {
+  if (!session || busy) return;
+  const current = session;
+  busy = true;
+  showError("room-error");
+  renderSettings();
+  renderHandControls();
+  renderRoomActions();
+  try {
+    const next = await request(`/${current.code}/${name}`, { token: current.token, data });
+    if (session !== current) return;
+    if (onSuccess) onSuccess();
+    else {
+      connectionStatus(true);
+      acceptState(next);
+    }
+  } catch (error) {
+    if (session === current) showError("room-error", error);
+  } finally {
+    if (session === current) {
+      busy = false;
+      renderRoomActions();
+      renderSettings();
+      renderHandControls();
+    }
+  }
+}
+
+byId("entry-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (entryBusy) return;
+  const name = byId("nickname").value.trim();
+  const code = byId("room-code").value.trim().toUpperCase();
+  const joining = event.submitter?.value === "join" || byId("create-room").hidden;
+  if (!name) {
+    showError("entry-error", "enterNickname");
+    byId("nickname").focus();
+    return;
+  }
+  if (joining && !roomPattern.test(code)) {
+    showError("entry-error", "badRoomCode");
+    byId("room-code").focus();
+    return;
+  }
+  showError("entry-error");
+  entryBusy = true;
+  byId("join-room").disabled = true;
+  byId("create-room").disabled = true;
+  try {
+    const token = joining ? storedSession(code) : null;
+    if (token) {
+      openRoom(code, token);
+    } else {
+      const result = await request(joining ? `/${code}/join` : "", { data: { name } });
+      sessionStorage.setItem("two-heart:nickname", name);
+      openRoom(result.state.code, result.token, result.state);
+    }
+  } catch (error) {
+    showError("entry-error", error);
+  } finally {
+    entryBusy = false;
+    byId("join-room").disabled = false;
+    byId("create-room").disabled = false;
+  }
+});
+
+byId("room-code").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.isComposing) {
+    event.preventDefault();
+    byId("entry-form").requestSubmit(byId("join-room"));
+  }
+});
+byId("clear-invite").addEventListener("click", () => showHome());
+byId("resume-room").addEventListener("click", () => {
+  const code = sessionStorage.getItem("two-heart:last-room");
+  if (code && storedSession(code)) openRoom(code, storedSession(code));
+});
+byId("open-rules").addEventListener("click", () => byId("rules").showModal());
+byId("language").addEventListener("change", (event) => {
+  if (!supportedLocales.includes(event.target.value)) return;
+  locale = event.target.value;
+  saveLocale();
+  renderLanguage();
+});
+byId("game-history").open = matchMedia("(min-width: 1100px)").matches;
+byId("game-history").addEventListener("toggle", refreshHistory);
+byId("seat-capacity").addEventListener("change", (event) => {
+  action("capacity", { capacity: Number(event.target.value) });
+});
+byId("add-computer").addEventListener("click", () => action("addbot", {}));
+byId("remove-computer").addEventListener("click", () => action("removebot", {}));
+byId("start-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  action("start", {
+    limit: state.phase === "round_end" ? state.limit : Number(byId("score-limit").value),
+    fill: state.phase === "lobby",
+  });
+});
+byId("autoplay").addEventListener("click", () => {
+  action("autoplay", { enabled: !state.players[state.you].autoplay });
+});
+byId("leave").addEventListener("click", () => {
+  if (busy || !state) return;
+  if (state.phase === "lobby") {
+    action("leave", {}, () => {
+      forgetSession(session.code);
+      showHome();
+    });
+  } else {
+    showHome();
+  }
+});
+byId("invite").addEventListener("click", async () => {
+  const current = session;
+  const url = String(roomLink(current.code));
+  try {
+    await navigator.clipboard.writeText(url);
+    if (session === current) {
+      inviteCopied = true;
+      byId("invite").textContent = t("copied");
+    }
+  } catch {
+    if (session !== current) return;
+    const field = byId("invite-url");
+    byId("invite-fallback").hidden = false;
+    field.value = url;
+    field.focus();
+    field.select();
+    if (document.execCommand("copy")) {
+      inviteCopied = true;
+      byId("invite").textContent = t("copied");
+      byId("invite-fallback").hidden = true;
+      byId("invite").focus();
+    }
+  }
+});
+byId("hand").addEventListener("click", (event) => {
+  const card = event.target.closest("button[data-id]");
+  if (!card || !canSelect() || busy) return;
+  const id = Number(card.dataset.id);
+  if (manualTurn?.locked.has(id)) return;
+  if (selected.has(id)) selected.delete(id);
+  else selected.add(id);
+  showError("room-error");
+  renderHandControls();
+});
+byId("suggest").addEventListener("click", async () => {
+  const turn = manualTurn;
+  if (!turn || busy || turn.discards || turn.loading) return;
+  if (!turn.options) {
+    const previous = [...selected];
+    turn.loading = true;
+    renderHandControls();
+    try {
+      const { turnRevision, options } = await request(`/${session.code}/suggest`, { token: session.token });
+      if (manualTurn !== turn || state.turnRevision !== turnRevision) return;
+      turn.options = options;
+      if (selected.size !== previous.length || previous.some((id) => !selected.has(id))) return;
+    } catch (error) {
+      if (manualTurn === turn) showError("room-error", error);
+      return;
+    } finally {
+      turn.loading = false;
+      if (manualTurn === turn) renderHandControls();
+    }
+  }
+  if (busy || !turn.options.length) return;
+  const cards = turn.options[turn.index];
+  turn.index = (turn.index + 1) % turn.options.length;
+  selected = new Set(cards);
+  const card = byId("hand").querySelector(`[data-id="${cards[0]}"]`);
+  card?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  showError("room-error");
+  renderHandControls();
+});
+byId("play").addEventListener("click", () => {
+  action(state.phase === "pass" ? "pass" : "play", {
+    cards: [...selected],
+    revision: state.revision,
+  });
+});
+
+const code = new URLSearchParams(location.search).get("room")?.toUpperCase();
+const invited = roomPattern.test(code || "") ? code : "";
+renderLanguage();
+showHome(invited);
+if (invited && storedSession(invited)) openRoom(invited, storedSession(invited));
