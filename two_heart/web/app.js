@@ -256,13 +256,13 @@ function passDescription(offset, capacity) {
   return t("passDescription", { direction: passDirection(offset, capacity) });
 }
 
-const botTierLabels = { easy: "v1", medium: "v2", hard: "v3" };
+const botTierKeys = { easy: "botTierEasy", medium: "botTierMedium", hard: "botTierHard" };
 
 function playerName(player) {
   if (!player.computer) return player.name;
-  const tier = botTierLabels[player.botLevel];
-  return tier
-    ? t("botNameLeveled", { number: player.computerNumber, tier })
+  const tierKey = botTierKeys[player.botLevel];
+  return tierKey
+    ? t("botNameLeveled", { number: player.computerNumber, tier: t(tierKey) })
     : t("botName", { number: player.computerNumber });
 }
 
