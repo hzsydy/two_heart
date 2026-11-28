@@ -1,4 +1,4 @@
-# two_heart
+# 双心 (two_heart)
 
 The famous [Hearts](https://en.wikipedia.org/wiki/Microsoft_Hearts) on Windows XP, but with 2 decks and 3–7 players!
 
@@ -6,7 +6,7 @@ Motivated by [Tractor](https://www.pagat.com/kt5/tractor.html), a popular 2-deck
 
 ## 中文规则
 
-本游戏是红心大战的两副牌变体。
+本游戏名为**双心**，是红心大战的两副牌变体。
 
 从规则里能看到很多升级（也称拖拉机、八十分）的味道，但本游戏的牌型大小和升级**正好相反**——牌型越整齐越小，单张反而更大，也许可以称为“降级”。
 

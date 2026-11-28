@@ -4,9 +4,9 @@ const supportedLocales = ["zh", "en"];
 const languageKey = "two-heart:language";
 // Each entry lists Simplified Chinese, then English.
 const messages = {
-  title: ["双副红心 · 联机牌桌", "Two-Deck Hearts · Online"],
-  description: ["和朋友同桌打双副红心，3 至 7 人在线游玩。", "Play Two-Deck Hearts online with friends or bots. For 3–7 players."],
-  gameName: ["双副红心", "Two-Deck Hearts"],
+  title: ["双心 · 联机牌桌", "Two Hearts · Online"],
+  description: ["和朋友同桌打双心，3 至 7 人在线游玩。", "Play Two Hearts online with friends or bots. For 3–7 players."],
+  gameName: ["双心", "Two Hearts"],
   language: ["语言", "Language"],
   rules: ["游戏规则", "Rules"],
   introPlayers: ["双副牌 · 3–7 人联机", "Two decks · 3–7 players"],
