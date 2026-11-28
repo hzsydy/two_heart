@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import secrets
+import threading
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -19,7 +20,8 @@ from .logic.game import (
 
 
 ROOM_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'
-ROOM_TTL = 24 * 60 * 60
+ROOM_TTL = 30 * 60
+EXPIRE_INTERVAL = 30.0
 MAX_ROOMS = 256
 MAX_HISTORY = 100
 
@@ -92,6 +94,7 @@ class Room:
     limit: int
     capacity: int = 3
     updated_at: float = field(default_factory=time.monotonic)
+    last_seen: float = field(default_factory=time.monotonic)
     revision: int = 1
     phase: str = 'lobby'
     round: int = 0
@@ -106,16 +109,36 @@ class Room:
     history: deque[dict] = field(default_factory=lambda: deque(maxlen=MAX_HISTORY))
     history_version: int = 0
     turn_revision: int = field(init=False)
+    cond: threading.Condition = field(default_factory=threading.Condition, init=False, repr=False, compare=False)
+    closed: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.turn_revision = self.revision
 
-    def touch(self) -> None:
-        self.updated_at = time.monotonic()
+    def notify(self) -> None:
+        with self.cond:
+            self.cond.notify_all()
+
+    def needs_computer(self) -> bool:
+        if self.phase == 'pass':
+            return any(player.automated and player.passed is None for player in self.players)
+        if self.phase == 'play':
+            return self.turn is not None and self.players[self.turn].automated
+        return False
+
+    def touch(self, *, by_human: bool = True) -> None:
+        now = time.monotonic()
+        self.updated_at = now
+        if by_human:
+            self.last_seen = now
         self.revision += 1
         self.turn_revision = self.revision
 
+    def mark_seen(self) -> None:
+        self.last_seen = time.monotonic()
+
     def set_autoplay(self, seat: int, enabled: bool) -> None:
+        self.mark_seen()
         player = self.players[seat]
         if player.autoplay != enabled:
             player.autoplay = enabled
@@ -219,10 +242,10 @@ class Room:
         self.turn = None
         self.touch()
 
-    def open_trick(self) -> None:
+    def open_trick(self, *, by_human: bool = True) -> None:
         self.phase = 'play'
         self.turn = next(seat for seat, player in enumerate(self.players) if CLUB_TWO in player.hand)
-        self.play(self.turn, [CLUB_TWO], self.revision)
+        self.play(self.turn, [CLUB_TWO], self.revision, by_human=by_human)
 
     @property
     def pass_offset(self) -> int:
@@ -231,7 +254,7 @@ class Room:
     def receive_from(self, seat: int) -> int:
         return (seat - self.pass_offset) % self.capacity
 
-    def submit_pass(self, seat: int, cards: list[int]) -> None:
+    def submit_pass(self, seat: int, cards: list[int], *, by_human: bool = True) -> None:
         player = self.players[seat]
         if self.phase != 'pass' or player.passed is not None:
             raise RoomError('passUnavailable', '当前不能提交换牌。', 409)
@@ -245,9 +268,9 @@ class Room:
                 other.hand = sorted_hand([
                     card for card in other.hand if card not in other.passed
                 ] + source.passed)
-            self.open_trick()
+            self.open_trick(by_human=by_human)
         else:
-            self.touch()
+            self.touch(by_human=by_human)
 
     @staticmethod
     def check_cards(player: Player, cards: list[int]) -> None:
@@ -271,7 +294,7 @@ class Room:
                     return [forced]
         return cards
 
-    def play(self, seat: int, cards: list[int], revision: int) -> None:
+    def play(self, seat: int, cards: list[int], revision: int, *, by_human: bool = True) -> None:
         if (self.phase != 'play' or self.turn != seat or type(revision) is not int
                 or not self.turn_revision <= revision <= self.revision):
             raise RoomError('staleTurn', '牌桌已更新，请按当前回合出牌。', 409)
@@ -305,7 +328,7 @@ class Room:
                 self.finish_round()
         else:
             self.turn = (seat + 1) % len(self.players)
-        self.touch()
+        self.touch(by_human=by_human)
 
     def finish_round(self) -> None:
         self.shooter = next(
@@ -324,39 +347,81 @@ class Room:
             'match_end' if any(player.total >= self.limit for player in self.players) else 'round_end'
         )
 
-    def advance_computer(self) -> None:
+    def plan_computer_move(self) -> dict | None:
         if self.phase == 'pass':
+            tasks = []
+            seat_count = len(self.players)
             for seat, player in enumerate(self.players):
                 if player.automated and player.passed is None:
                     level = (player.bot_level or DEFAULT_BOT_LEVEL) if player.computer else DEFAULT_BOT_LEVEL
-                    self.submit_pass(
-                        seat,
-                        computer_pass(
-                            player.hand,
-                            seat_count=len(self.players),
-                            pass_offset=self.pass_offset,
-                            level=level,
-                        ),
-                    )
-        elif self.phase == 'play' and self.players[self.turn].automated:
+                    tasks.append((seat, list(player.hand), seat_count, self.pass_offset, level))
+            if not tasks:
+                return None
+            return {'kind': 'pass', 'round': self.round, 'tasks': tasks}
+        if self.phase == 'play' and self.turn is not None and self.players[self.turn].automated:
             seat = self.turn
             player = self.players[seat]
             level = (player.bot_level or DEFAULT_BOT_LEVEL) if player.computer else DEFAULT_BOT_LEVEL
-            recipient = (seat + self.pass_offset) % len(self.players)
+            seat_count = len(self.players)
+            recipient = (seat + self.pass_offset) % seat_count
             source = self.players[self.receive_from(seat)] if self.round else None
-            cards = computer_play(
-                player.hand, self.plays,
-                first=self.trick_number == 1, hearts_broken=self.hearts_broken,
-                last=len(self.plays) + 1 == len(self.players),
-                seat_count=len(self.players),
-                tricks=(trick['plays'] for trick in self.history if trick['round'] == self.round),
-                seat=seat, passed=(recipient, player.passed) if player.passed else None,
-                round_scores=[other.score for other in self.players],
-                pass_offset=self.pass_offset,
-                received=source.passed if source and source.passed else None,
-                level=level,
-            )
-            self.play(seat, cards, self.revision)
+            plays_copy = [{'seat': play['seat'], 'cards': list(play['cards'])} for play in self.plays]
+            tricks_copy = [
+                [{'seat': play['seat'], 'cards': list(play['cards'])} for play in trick['plays']]
+                for trick in self.history if trick['round'] == self.round
+            ]
+            return {
+                'kind': 'play',
+                'seat': seat,
+                'turn_revision': self.turn_revision,
+                'kwargs': {
+                    'hand': list(player.hand),
+                    'plays': plays_copy,
+                    'first': self.trick_number == 1,
+                    'hearts_broken': self.hearts_broken,
+                    'last': len(self.plays) + 1 == seat_count,
+                    'seat_count': seat_count,
+                    'tricks': tricks_copy,
+                    'seat': seat,
+                    'passed': (recipient, list(player.passed)) if player.passed else None,
+                    'round_scores': [other.score for other in self.players],
+                    'pass_offset': self.pass_offset,
+                    'received': list(source.passed) if source and source.passed else None,
+                    'level': level,
+                },
+            }
+        return None
+
+    def apply_computer_move(self, plan: dict, result: object) -> bool:
+        before = self.revision
+        if plan['kind'] == 'pass':
+            if self.phase != 'pass' or self.round != plan['round']:
+                return False
+            for seat, cards in result:
+                if seat < len(self.players):
+                    player = self.players[seat]
+                    if player.automated and player.passed is None:
+                        self.submit_pass(seat, cards, by_human=False)
+            return self.revision != before
+        if plan['kind'] == 'play':
+            seat = plan['seat']
+            if (
+                self.phase != 'play'
+                or self.turn != seat
+                or self.turn_revision != plan['turn_revision']
+                or seat >= len(self.players)
+                or not self.players[seat].automated
+            ):
+                return False
+            self.play(seat, result, self.revision, by_human=False)
+            return self.revision != before
+        return False
+
+    def advance_computer(self) -> None:
+        plan = self.plan_computer_move()
+        if plan is not None:
+            result = compute_computer_move(plan)
+            self.apply_computer_move(plan, result)
 
     def hint(self, seat: int) -> list[int]:
         if self.phase != 'play' or self.turn != seat:
@@ -377,16 +442,35 @@ class Room:
             ranks.sort()
         return remaining
 
-    def view(self, seat: int) -> dict:
+    def summary(self) -> dict:
+        return {
+            'code': self.code,
+            'phase': self.phase,
+            'round': self.round,
+            'capacity': self.capacity,
+            'playerCount': len(self.players),
+            'humanCount': sum(not player.computer for player in self.players),
+            'players': [
+                {
+                    'name': other.name,
+                    'computer': other.computer,
+                    'computerNumber': other.computer_number,
+                    'botLevel': other.bot_level,
+                }
+                for other in self.players
+            ],
+        }
+
+    def view(self, seat: int | None) -> dict:
         def cards_view(cards: list[int]) -> list[dict]:
             return [card_view(card) for card in cards]
 
         last = self.last_trick
         challenge = self.challenge
-        player = self.players[seat]
+        player = self.players[seat] if seat is not None else None
         return {
             'code': self.code, 'revision': self.revision, 'turnRevision': self.turn_revision,
-            'phase': self.phase, 'you': seat,
+            'phase': self.phase, 'you': seat, 'spectator': seat is None,
             'capacity': self.capacity, 'limit': self.limit, 'round': self.round,
             'passOffset': self.pass_offset,
             'trickNumber': self.trick_number, 'turn': self.turn,
@@ -402,11 +486,14 @@ class Room:
                 }
                 for other in self.players
             ],
-            'hand': cards_view(player.hand), 'hint': self.hint(seat), 'passed': player.passed,
+            'hand': cards_view(player.hand) if player is not None else [],
+            'hint': self.hint(seat) if seat is not None else [],
+            'passed': player.passed if player is not None else None,
             'remaining': self.remaining_cards(),
-            'receiveFrom': self.receive_from(seat) if player.passed is not None else None,
+            'receiveFrom': self.receive_from(seat) if player is not None and player.passed is not None else None,
             'received': cards_view(self.players[self.receive_from(seat)].passed)
-            if player.passed is not None and self.phase == 'play' and self.trick_number == 1 else [],
+            if player is not None and player.passed is not None and self.phase == 'play' and self.trick_number == 1
+            else [],
             'plays': plays_view(self.plays),
             'lastTrick': trick_view(last) if last else None,
             'challenge': {
@@ -422,12 +509,14 @@ class Room:
 
     def to_dict(self, *, now_mono: float, now_wall: float) -> dict:
         age = max(0.0, now_mono - self.updated_at)
+        seen_age = max(0.0, now_mono - self.last_seen)
         return {
             'code': self.code,
             'players': [player.to_dict() for player in self.players],
             'limit': self.limit,
             'capacity': self.capacity,
             'updated_at_wall': now_wall - age,
+            'last_seen_wall': now_wall - seen_age,
             'revision': self.revision,
             'turn_revision': self.turn_revision,
             'phase': self.phase,
@@ -446,13 +535,17 @@ class Room:
 
     @classmethod
     def from_dict(cls, data: dict, *, now_mono: float, now_wall: float) -> Room:
-        age = max(0.0, now_wall - float(data.get('updated_at_wall', now_wall)))
+        updated_wall = float(data.get('updated_at_wall', now_wall))
+        seen_wall = float(data.get('last_seen_wall', updated_wall))
+        age = max(0.0, now_wall - updated_wall)
+        seen_age = max(0.0, now_wall - seen_wall)
         room = cls(
             code=data['code'],
             players=[Player.from_dict(p) for p in data['players']],
             limit=int(data['limit']),
             capacity=int(data.get('capacity', 3)),
             updated_at=now_mono - age,
+            last_seen=now_mono - seen_age,
             revision=int(data.get('revision', 1)),
             phase=data.get('phase', 'lobby'),
             round=int(data.get('round', 0)),
@@ -506,53 +599,154 @@ def score_limit(value: object) -> int:
     return value
 
 
+def compute_computer_move(plan: dict) -> object:
+    """Compute a computer pass/play decision outside any room lock."""
+    if plan['kind'] == 'pass':
+        return [
+            (
+                seat,
+                computer_pass(hand, seat_count=seat_count, pass_offset=pass_offset, level=level),
+            )
+            for seat, hand, seat_count, pass_offset, level in plan['tasks']
+        ]
+    return computer_play(**plan['kwargs'])
+
+
 class Rooms:
-    def __init__(self) -> None:
+    def __init__(self, *, ttl: float = ROOM_TTL) -> None:
         self.rooms: dict[str, Room] = {}
+        self.ttl = ttl
+        self._last_expire: float = 0.0
 
-    def expire(self) -> None:
-        cutoff = time.monotonic() - ROOM_TTL
-        for code in [code for code, room in self.rooms.items() if room.updated_at < cutoff]:
-            del self.rooms[code]
+    @staticmethod
+    def is_dir_store(path: str | Path) -> bool:
+        return Path(path).suffix.lower() != '.json'
 
-    def save(self, path: str | Path) -> None:
-        self.expire()
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
+    def expire(self, *, force: bool = False) -> list[Room]:
+        now = time.monotonic()
+        if not force and now - self._last_expire < EXPIRE_INTERVAL:
+            return []
+        self._last_expire = now
+        cutoff = now - self.ttl
+        removed: list[Room] = []
+        for code in [code for code, room in self.rooms.items() if room.last_seen < cutoff]:
+            room = self.rooms.pop(code)
+            with room.cond:
+                room.closed = True
+                room.notify()
+            removed.append(room)
+        return removed
+
+    def snapshot(self) -> dict:
+        self.expire(force=True)
         now_mono = time.monotonic()
         now_wall = time.time()
-        payload = {
+        return {
             'version': 1,
             'rooms': [
                 room.to_dict(now_mono=now_mono, now_wall=now_wall)
                 for room in self.rooms.values()
             ],
         }
-        tmp = target.with_name(f'{target.name}.tmp.{os.getpid()}')
+
+    @staticmethod
+    def write_snapshot(path: str | Path, payload: dict) -> None:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f'{target.name}.tmp.{os.getpid()}.{threading.get_ident()}')
         with tmp.open('w', encoding='utf-8') as handle:
             json.dump(payload, handle, ensure_ascii=False, separators=(',', ':'))
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, target)
 
-    def load(self, path: str | Path) -> int:
-        source = Path(path)
+    @classmethod
+    def write_room_file(cls, directory: str | Path, code: str, payload: dict) -> None:
+        target = Path(directory) / f'{code}.json'
+        cls.write_snapshot(target, payload)
+
+    @staticmethod
+    def delete_room_file(directory: str | Path, code: str) -> None:
+        try:
+            (Path(directory) / f'{code}.json').unlink(missing_ok=True)
+        except OSError:
+            logging.exception('Failed to remove expired room file %s', code)
+
+    def save(self, path: str | Path) -> None:
+        target = Path(path)
+        if not self.is_dir_store(target):
+            self.write_snapshot(target, self.snapshot())
+            return
+        self.expire(force=True)
+        target.mkdir(parents=True, exist_ok=True)
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        active_codes = set(self.rooms)
+        for code, room in self.rooms.items():
+            self.write_room_file(target, code, room.to_dict(now_mono=now_mono, now_wall=now_wall))
+        for existing in target.glob('*.json'):
+            if existing.stem not in active_codes:
+                existing.unlink(missing_ok=True)
+
+    def _load_legacy_file(self, source: Path, *, now_mono: float, now_wall: float) -> list[Room]:
         if not source.is_file():
-            return 0
+            return []
         try:
             data = json.loads(source.read_text(encoding='utf-8'))
-            now_mono = time.monotonic()
-            now_wall = time.time()
-            restored = 0
+            loaded: list[Room] = []
             for item in data.get('rooms', []):
                 room = Room.from_dict(item, now_mono=now_mono, now_wall=now_wall)
-                if now_mono - room.updated_at < ROOM_TTL:
-                    self.rooms[room.code] = room
-                    restored += 1
-            return restored
+                if now_mono - room.last_seen < self.ttl:
+                    loaded.append(room)
+            return loaded
         except Exception:
             logging.exception('Failed to load persisted rooms from %s', source)
-            return 0
+            return []
+
+    def load(self, path: str | Path) -> int:
+        source = Path(path)
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        if not self.is_dir_store(source):
+            restored = 0
+            for room in self._load_legacy_file(source, now_mono=now_mono, now_wall=now_wall):
+                self.rooms[room.code] = room
+                restored += 1
+            return restored
+
+        restored = 0
+        if source.is_dir():
+            for entry in sorted(source.glob('*.json')):
+                try:
+                    item = json.loads(entry.read_text(encoding='utf-8'))
+                    room = Room.from_dict(item, now_mono=now_mono, now_wall=now_wall)
+                except Exception:
+                    logging.exception('Failed to load room file %s', entry)
+                    continue
+                if now_mono - room.last_seen < self.ttl:
+                    self.rooms[room.code] = room
+                    restored += 1
+                else:
+                    entry.unlink(missing_ok=True)
+
+        # Auto-migrate legacy single rooms.json next to the per-room directory if present.
+        legacy = source.parent / 'rooms.json'
+        if legacy.is_file():
+            migrated = self._load_legacy_file(legacy, now_mono=now_mono, now_wall=now_wall)
+            if migrated:
+                source.mkdir(parents=True, exist_ok=True)
+                for room in migrated:
+                    if room.code not in self.rooms:
+                        self.rooms[room.code] = room
+                        self.write_room_file(
+                            source, room.code, room.to_dict(now_mono=now_mono, now_wall=now_wall),
+                        )
+                        restored += 1
+            try:
+                legacy.unlink(missing_ok=True)
+            except OSError:
+                logging.exception('Failed to remove legacy state file %s after migration', legacy)
+        return restored
 
     def get(self, code: str) -> Room:
         self.expire()
@@ -561,11 +755,16 @@ class Rooms:
             raise RoomError('roomMissing', '找不到这个房间，可能已经关闭。', 404)
         return room
 
+    def list_public(self) -> list[dict]:
+        self.expire()
+        ordered = sorted(self.rooms.values(), key=lambda room: room.updated_at, reverse=True)
+        return [room.summary() for room in ordered]
+
     def create(self, data: dict) -> tuple[Room, Player]:
         player = Player(player_name(data.get('name')))
         limit = score_limit(data.get('limit', 200))
         capacity = seat_capacity(data.get('capacity', 3))
-        self.expire()
+        self.expire(force=len(self.rooms) >= MAX_ROOMS)
         if len(self.rooms) >= MAX_ROOMS:
             raise RoomError('roomsBusy', '目前房间已满，请稍后再试。', 503)
         while True:
@@ -595,7 +794,9 @@ class Rooms:
         room.players.pop(seat)
         host = next((index for index, player in enumerate(room.players) if not player.computer), None)
         if host is None:
-            del self.rooms[room.code]
+            self.rooms.pop(room.code, None)
+            room.closed = True
+            room.notify()
         else:
             if host:
                 room.players.insert(0, room.players.pop(host))

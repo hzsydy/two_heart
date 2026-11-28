@@ -19,6 +19,7 @@ const seatPositions = {
 let session;
 let state;
 let pollTimer;
+let pollController;
 let busy = false;
 let entryBusy = false;
 let settingsKey = "";
@@ -33,6 +34,8 @@ let invitedRoom = "";
 let connected = true;
 let inviteCopied = false;
 let aiInfo = null;
+let activeRooms = [];
+let roomsLoadError = false;
 const shownErrors = new Map();
 
 function element(tag, className, content) {
@@ -51,9 +54,12 @@ function showError(id, issue = null) {
   node.hidden = !issue;
 }
 
-function roomLink(code) {
+function roomLink(code, spectate = false) {
   const url = new URL(location.pathname, location.origin);
-  if (code) url.searchParams.set("room", code);
+  if (code) {
+    url.searchParams.set("room", code);
+    if (spectate) url.searchParams.set("spectate", "1");
+  }
   return url;
 }
 
@@ -68,6 +74,69 @@ function forgetSession(code) {
   }
 }
 
+function phaseLabel(room) {
+  const map = {
+    lobby: "phaseLobby",
+    pass: "phasePass",
+    play: "phasePlay",
+    round_end: "phaseRoundEnd",
+    match_end: "phaseMatchEnd",
+  };
+  return t(map[room.phase] || "phaseLobby", { round: room.round || 1 });
+}
+
+function renderRoomList() {
+  const section = byId("room-list-section");
+  const container = byId("room-list");
+  if (!section || !container) return;
+  section.hidden = Boolean(invitedRoom);
+  if (section.hidden) return;
+  if (roomsLoadError) {
+    container.replaceChildren(element("p", "room-list-empty", t("roomListError")));
+    return;
+  }
+  if (!activeRooms.length) {
+    container.replaceChildren(element("p", "room-list-empty", t("noActiveRooms")));
+    return;
+  }
+  const items = activeRooms.map((room) => {
+    const item = element("div", "room-list-item");
+    const meta = element("div", "room-list-meta");
+    const top = element("div", "room-list-top");
+    top.append(
+      element("span", "room-list-code", room.code),
+      element("span", "room-list-phase", phaseLabel(room)),
+    );
+    const names = (room.players || []).map(playerName).join(", ");
+    const occupancy = t("roomOccupancy", { count: room.playerCount, capacity: room.capacity });
+    const playersLine = element("span", "room-list-players", names ? `${occupancy} · ${names}` : occupancy);
+    playersLine.title = playersLine.textContent;
+    meta.append(top, playersLine);
+    const btn = element("button", "button secondary compact", t("spectate"));
+    btn.type = "button";
+    btn.dataset.spectateCode = room.code;
+    btn.disabled = entryBusy;
+    item.append(meta, btn);
+    return item;
+  });
+  container.replaceChildren(...items);
+}
+
+async function loadActiveRooms() {
+  const refreshBtn = byId("refresh-rooms");
+  if (refreshBtn) refreshBtn.disabled = true;
+  try {
+    const data = await request("");
+    activeRooms = Array.isArray(data?.rooms) ? data.rooms : [];
+    roomsLoadError = false;
+  } catch {
+    roomsLoadError = true;
+  } finally {
+    if (refreshBtn) refreshBtn.disabled = false;
+    renderRoomList();
+  }
+}
+
 function renderEntry() {
   const code = invitedRoom;
   byId("entry-heading").textContent = t(code ? "joinTitle" : "entry");
@@ -78,6 +147,7 @@ function renderEntry() {
   const lastRoom = sessionStorage.getItem("two-heart:last-room");
   byId("resume-room").hidden = !lastRoom || !storedSession(lastRoom) || lastRoom === code;
   byId("resume-room").textContent = t("resume", { code: lastRoom || "" });
+  renderRoomList();
   const versionNode = byId("ai-version");
   if (!aiInfo) {
     versionNode.hidden = true;
@@ -111,8 +181,17 @@ async function loadServerInfo() {
   }
 }
 
-function showHome(code = "", issue = null) {
+function stopPolling() {
   clearTimeout(pollTimer);
+  pollTimer = undefined;
+  if (pollController) {
+    pollController.abort();
+    pollController = undefined;
+  }
+}
+
+function showHome(code = "", issue = null) {
+  stopPolling();
   session = undefined;
   state = undefined;
   busy = false;
@@ -124,6 +203,7 @@ function showHome(code = "", issue = null) {
   renderEntry();
   showError("entry-error", issue);
   history.replaceState(null, "", roomLink(code));
+  if (!code) loadActiveRooms();
 }
 
 async function request(suffix = "", options = {}) {
@@ -132,7 +212,18 @@ async function request(suffix = "", options = {}) {
   if (options.data !== undefined) headers.set("Content-Type", "application/json");
   let response;
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
+  const timeoutMs = options.timeoutMs ?? 8000;
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const externalSignal = options.signal;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
   try {
     response = await fetch(`${apiBase}${suffix}`, {
       method: options.data === undefined ? "GET" : "POST",
@@ -141,10 +232,14 @@ async function request(suffix = "", options = {}) {
       cache: "no-store",
       signal: controller.signal,
     });
-  } catch {
+  } catch (error) {
+    if (!timedOut && externalSignal?.aborted) {
+      throw Object.assign(new Error("aborted"), { aborted: true });
+    }
     throw Object.assign(new Error(t("connectionLost")), { code: "connectionLost" });
   } finally {
     clearTimeout(timeout);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
   }
   if (response.status === 204) return null;
   const data = await response.json().catch(() => ({}));
@@ -168,15 +263,16 @@ function connectionStatus(online) {
 
 function acceptState(next) {
   if (!next || next.code !== session?.code || (state && next.revision <= state.revision)) return;
+  const isSpectator = Boolean(next.spectator || next.you === null);
   const sameTurn = next.turnRevision === state?.turnRevision;
   const hand = new Set(next.hand.map((card) => card.id));
-  selected = next.phase === state?.phase && !next.players[next.you].autoplay
+  selected = !isSpectator && next.phase === state?.phase && !next.players[next.you]?.autoplay
     && (next.phase !== "play" || sameTurn)
     ? new Set([...selected].filter((id) => hand.has(id)))
     : new Set();
-  if (next.phase === "pass" && next.passed) selected = new Set(next.passed);
+  if (!isSpectator && next.phase === "pass" && next.passed) selected = new Set(next.passed);
   state = next;
-  if (state.phase !== "play" || !canSelect()) {
+  if (isSpectator || state.phase !== "play" || !canSelect()) {
     manualTurn = undefined;
   } else if (!manualTurn || !sameTurn) {
     const lead = state.plays[0]?.cards ?? [];
@@ -191,33 +287,53 @@ function acceptState(next) {
 
 async function poll(current) {
   if (current !== session) return;
-  let delay = document.hidden ? 2500 : 800;
+  pollTimer = undefined;
+  const useLongPoll = Boolean(state) && !document.hidden;
+  const waitSeconds = useLongPoll ? 15 : 0;
+  let delay = document.hidden ? 2500 : (useLongPoll ? 50 : 200);
+  const controller = new AbortController();
+  pollController = controller;
   try {
-    const after = state ? `?after=${state.revision}` : "";
-    const next = await request(`/${current.code}${after}`, { token: current.token });
+    const query = state
+      ? `?after=${state.revision}${waitSeconds ? `&wait=${waitSeconds}` : ""}`
+      : "";
+    const path = current.spectator ? `/${current.code}/spectate${query}` : `/${current.code}${query}`;
+    const opts = {
+      signal: controller.signal,
+      timeoutMs: waitSeconds ? (waitSeconds + 8) * 1000 : 8000,
+    };
+    if (!current.spectator) opts.token = current.token;
+    const next = await request(path, opts);
     if (session !== current) return;
     connectionStatus(true);
     acceptState(next);
   } catch (error) {
-    if (session !== current) return;
+    if (error?.aborted || session !== current) return;
     if (error.status === 401 || error.status === 404) {
-      forgetSession(current.code);
+      if (!current.spectator) forgetSession(current.code);
       showHome("", error);
       return;
     }
     delay = 2000;
     connectionStatus(false);
     if (!state) showError("entry-error", "reconnectingRoom");
+  } finally {
+    if (pollController === controller) pollController = undefined;
   }
-  pollTimer = setTimeout(() => poll(current), delay);
+  if (session === current) {
+    pollTimer = setTimeout(() => poll(current), delay);
+  }
 }
 
-function openRoom(code, token, initial) {
-  clearTimeout(pollTimer);
-  session = { code, token };
-  sessionStorage.setItem(`two-heart:${code}`, token);
-  sessionStorage.setItem("two-heart:last-room", code);
-  history.replaceState(null, "", roomLink(code));
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && session && pollTimer !== undefined) {
+    clearTimeout(pollTimer);
+    pollTimer = undefined;
+    poll(session);
+  }
+});
+
+function resetRoomSession() {
   state = undefined;
   settingsKey = "";
   handKey = "";
@@ -233,8 +349,27 @@ function openRoom(code, token, initial) {
   connectionStatus(true);
   byId("invite-fallback").hidden = true;
   showError("room-error");
+}
+
+function openRoom(code, token, initial) {
+  stopPolling();
+  session = { code, token, spectator: false };
+  sessionStorage.setItem(`two-heart:${code}`, token);
+  sessionStorage.setItem("two-heart:last-room", code);
+  history.replaceState(null, "", roomLink(code));
+  resetRoomSession();
   acceptState(initial);
-  if (initial) pollTimer = setTimeout(() => poll(session), 800);
+  if (initial) pollTimer = setTimeout(() => poll(session), 50);
+  else poll(session);
+}
+
+function openSpectate(code, initial) {
+  stopPolling();
+  session = { code, token: null, spectator: true };
+  history.replaceState(null, "", roomLink(code, true));
+  resetRoomSession();
+  acceptState(initial);
+  if (initial) pollTimer = setTimeout(() => poll(session), 50);
   else poll(session);
 }
 
@@ -310,8 +445,9 @@ function localizedParts(key, values) {
 
 function renderSeats(plays = [], winner = null) {
   const bySeat = new Map(plays.map((play) => [play.seat, play.cards]));
+  const anchor = state.you ?? 0;
   const seats = seatPositions[state.capacity].map((position, offset) => {
-    const seat = (state.you + offset) % state.capacity;
+    const seat = (anchor + offset) % state.capacity;
     const player = state.players[seat];
     const spot = element("div", `table-spot ${position}`);
     const item = element("div", "seat");
@@ -551,7 +687,8 @@ async function refreshHistory() {
   const current = session;
   historyFlight = current;
   try {
-    const data = await request(`/${current.code}/history`, { token: current.token });
+    const path = current.spectator ? `/${current.code}/spectate/history` : `/${current.code}/history`;
+    const data = await request(path, current.spectator ? {} : { token: current.token });
     if (current !== session) return;
     renderHistory(data.entries);
     historyVersion = data.version;
@@ -567,11 +704,13 @@ async function refreshHistory() {
 }
 
 function canSelect() {
+  if (state.spectator || state.you === null) return false;
   if (state.players[state.you].autoplay) return false;
   return (state.phase === "pass" && !state.passed) || (state.phase === "play" && state.turn === state.you);
 }
 
 function renderHandControls() {
+  if (state.spectator || state.you === null) return;
   const passing = state.phase === "pass";
   const active = canSelect();
   const count = selected.size;
@@ -598,8 +737,14 @@ function renderHandControls() {
 }
 
 function renderHand() {
+  const zone = byId("hand-zone");
+  if (state.spectator || state.you === null) {
+    zone.hidden = true;
+    return;
+  }
+  zone.hidden = false;
   const hasHand = state.hand.length > 0;
-  byId("hand-zone").classList.toggle("empty-hand", !hasHand);
+  zone.classList.toggle("empty-hand", !hasHand);
   byId("hand-details").hidden = !hasHand;
   byId("hand-count").textContent = hasHand ? t("cardCount", { count: state.hand.length }) : "";
   const rail = byId("hand");
@@ -663,9 +808,12 @@ function renderHand() {
 
 function renderRoomActions() {
   const leave = byId("leave");
-  leave.textContent = t(state.phase === "lobby" ? "leave" : "home");
+  const spectating = Boolean(state.spectator);
+  leave.textContent = t(!spectating && state.phase === "lobby" ? "leave" : "home");
   leave.disabled = busy;
-  byId("invite").textContent = t(inviteCopied ? "copied" : "copyInvite");
+  byId("invite").textContent = t(inviteCopied ? "copied" : spectating ? "copySpectateLink" : "copyInvite");
+  const fallbackLabel = byId("invite-fallback").querySelector("label");
+  if (fallbackLabel) fallbackLabel.textContent = t(spectating ? "spectateLink" : "inviteLink");
 }
 
 function renderRoom() {
@@ -673,6 +821,7 @@ function renderRoom() {
   byId("room").hidden = false;
   byId("room").classList.toggle("lobby", state.phase === "lobby");
   byId("room-title").textContent = state.code;
+  byId("spectator-badge").hidden = !state.spectator;
   byId("room-kicker").textContent = t(state.round ? "dealNumber" : "onlineTable", { number: state.round });
   renderRoomActions();
   renderScore();
@@ -1032,13 +1181,14 @@ byId("entry-form").addEventListener("submit", async (event) => {
   if (entryBusy) return;
   const name = byId("nickname").value.trim();
   const code = byId("room-code").value.trim().toUpperCase();
-  const joining = event.submitter?.value === "join" || byId("create-room").hidden;
-  if (!name) {
+  const spectating = event.submitter?.value === "spectate";
+  const joining = !spectating && (event.submitter?.value === "join" || byId("create-room").hidden);
+  if (!spectating && !name) {
     showError("entry-error", "enterNickname");
     byId("nickname").focus();
     return;
   }
-  if (joining && !roomPattern.test(code)) {
+  if ((joining || spectating) && !roomPattern.test(code)) {
     showError("entry-error", "badRoomCode");
     byId("room-code").focus();
     return;
@@ -1046,22 +1196,58 @@ byId("entry-form").addEventListener("submit", async (event) => {
   showError("entry-error");
   entryBusy = true;
   byId("join-room").disabled = true;
+  byId("spectate-room").disabled = true;
   byId("create-room").disabled = true;
+  renderRoomList();
   try {
-    const token = joining ? storedSession(code) : null;
-    if (token) {
-      openRoom(code, token);
+    if (spectating) {
+      const initial = await request(`/${code}/spectate`);
+      openSpectate(code, initial);
     } else {
-      const result = await request(joining ? `/${code}/join` : "", { data: { name } });
-      sessionStorage.setItem("two-heart:nickname", name);
-      openRoom(result.state.code, result.token, result.state);
+      const token = joining ? storedSession(code) : null;
+      if (token) {
+        openRoom(code, token);
+      } else {
+        const result = await request(joining ? `/${code}/join` : "", { data: { name } });
+        sessionStorage.setItem("two-heart:nickname", name);
+        openRoom(result.state.code, result.token, result.state);
+      }
     }
   } catch (error) {
     showError("entry-error", error);
   } finally {
     entryBusy = false;
     byId("join-room").disabled = false;
+    byId("spectate-room").disabled = false;
     byId("create-room").disabled = false;
+    renderRoomList();
+  }
+});
+
+byId("refresh-rooms").addEventListener("click", loadActiveRooms);
+byId("room-list").addEventListener("click", async (event) => {
+  const button = event.target.closest("button[data-spectate-code]");
+  if (!button || entryBusy) return;
+  const code = button.dataset.spectateCode;
+  if (!roomPattern.test(code)) return;
+  showError("entry-error");
+  entryBusy = true;
+  byId("join-room").disabled = true;
+  byId("spectate-room").disabled = true;
+  byId("create-room").disabled = true;
+  renderRoomList();
+  try {
+    const initial = await request(`/${code}/spectate`);
+    openSpectate(code, initial);
+  } catch (error) {
+    showError("entry-error", error);
+    loadActiveRooms();
+  } finally {
+    entryBusy = false;
+    byId("join-room").disabled = false;
+    byId("spectate-room").disabled = false;
+    byId("create-room").disabled = false;
+    renderRoomList();
   }
 });
 
@@ -1100,11 +1286,12 @@ byId("start-form").addEventListener("submit", (event) => {
   });
 });
 byId("autoplay").addEventListener("click", () => {
+  if (!state || state.spectator || state.you === null) return;
   action("autoplay", { enabled: !state.players[state.you].autoplay });
 });
 byId("leave").addEventListener("click", () => {
   if (busy || !state) return;
-  if (state.phase === "lobby") {
+  if (!state.spectator && state.phase === "lobby") {
     action("leave", {}, () => {
       forgetSession(session.code);
       showHome();
@@ -1115,7 +1302,7 @@ byId("leave").addEventListener("click", () => {
 });
 byId("invite").addEventListener("click", async () => {
   const current = session;
-  const url = String(roomLink(current.code));
+  const url = String(roomLink(current.code, Boolean(current.spectator)));
   try {
     await navigator.clipboard.writeText(url);
     if (session === current) {
@@ -1183,9 +1370,12 @@ byId("play").addEventListener("click", () => {
   });
 });
 
-const code = new URLSearchParams(location.search).get("room")?.toUpperCase();
+const params = new URLSearchParams(location.search);
+const code = params.get("room")?.toUpperCase();
 const invited = roomPattern.test(code || "") ? code : "";
+const spectating = params.get("spectate") === "1";
 renderLanguage();
 showHome(invited);
 loadServerInfo();
-if (invited && storedSession(invited)) openRoom(invited, storedSession(invited));
+if (invited && spectating) openSpectate(invited);
+else if (invited && storedSession(invited)) openRoom(invited, storedSession(invited));

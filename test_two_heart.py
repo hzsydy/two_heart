@@ -692,6 +692,58 @@ class RulesTests(unittest.TestCase):
             broken = Rooms()
             self.assertEqual(broken.load(state_file), 0)
 
+    def test_per_room_directory_persistence_migration_and_30min_ttl(self):
+        from two_heart.rooms import ROOM_TTL
+
+        self.assertEqual(ROOM_TTL, 30 * 60)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rooms_dir = root / 'rooms'
+            rooms = Rooms(ttl=30 * 60)
+            r1, _ = rooms.create({'name': '房1'})
+            r2, _ = rooms.create({'name': '房2'})
+            rooms.save(rooms_dir)
+
+            self.assertTrue((rooms_dir / f'{r1.code}.json').is_file())
+            self.assertTrue((rooms_dir / f'{r2.code}.json').is_file())
+
+            # Corrupt one room file; the other room still loads cleanly.
+            (rooms_dir / f'{r2.code}.json').write_text('{broken', encoding='utf-8')
+            reloaded = Rooms(ttl=30 * 60)
+            self.assertEqual(reloaded.load(rooms_dir), 1)
+            self.assertIn(r1.code, reloaded.rooms)
+            self.assertNotIn(r2.code, reloaded.rooms)
+
+            # Expired room (>30min idle) is pruned and its file is deleted on load.
+            stale_path = rooms_dir / f'{r1.code}.json'
+            data = json.loads(stale_path.read_text(encoding='utf-8'))
+            data['last_seen_wall'] = time.time() - 31 * 60
+            stale_path.write_text(json.dumps(data), encoding='utf-8')
+            pruned = Rooms(ttl=30 * 60)
+            self.assertEqual(pruned.load(rooms_dir), 0)
+            self.assertFalse(stale_path.exists())
+
+            # Legacy single rooms.json next to rooms/ auto-migrates active rooms and removes legacy file.
+            legacy = root / 'rooms.json'
+            legacy_rooms = Rooms(ttl=30 * 60)
+            active, _ = legacy_rooms.create({'name': '活跃'})
+            expired, _ = legacy_rooms.create({'name': '过期'})
+            expired.last_seen = time.monotonic() - 31 * 60
+            payload = {
+                'version': 1,
+                'rooms': [
+                    active.to_dict(now_mono=time.monotonic(), now_wall=time.time()),
+                    expired.to_dict(now_mono=time.monotonic(), now_wall=time.time()),
+                ],
+            }
+            legacy.write_text(json.dumps(payload), encoding='utf-8')
+            migrated = Rooms(ttl=30 * 60)
+            self.assertEqual(migrated.load(rooms_dir), 1)
+            self.assertIn(active.code, migrated.rooms)
+            self.assertTrue((rooms_dir / f'{active.code}.json').is_file())
+            self.assertFalse((rooms_dir / f'{expired.code}.json').exists())
+            self.assertFalse(legacy.exists())
+
     def test_remaining_cards_list_all_unplayed_cards_by_suit(self):
         room = Room('AAAAAA', [Player(str(seat)) for seat in range(4)], 9999, capacity=4)
         self.assertEqual(room.view(0)['remaining'], {suit: [] for suit in SUITS})
@@ -1074,6 +1126,222 @@ class OnlineTests(unittest.TestCase):
                 srv2.shutdown()
                 srv2.server_close()
                 th2.join(timeout=5)
+
+    def test_spectate_and_room_listing_hide_private_hands(self):
+        status, host = self.call('/api/rooms', {'name': '观战房主'})
+        self.assertEqual(status, 200)
+        code = host['state']['code']
+        token = host['token']
+        path = '/api/rooms/' + code
+
+        status, listing = self.call('/api/rooms')
+        self.assertEqual(status, 200)
+        entry = next((r for r in listing['rooms'] if r['code'] == code), None)
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry['phase'], 'lobby')
+        self.assertEqual(entry['playerCount'], 1)
+        self.assertEqual(entry['capacity'], 3)
+        self.assertNotIn('token', json.dumps(entry))
+
+        self.assertEqual(self.call('/api/rooms/ZZZZZZ/spectate')[0], 404)
+        status, spec = self.call(path + '/spectate')
+        self.assertEqual(status, 200)
+        self.assertTrue(spec['spectator'])
+        self.assertIsNone(spec['you'])
+        self.assertEqual(spec['hand'], [])
+        self.assertEqual(spec['hint'], [])
+        self.assertIsNone(spec['passed'])
+        self.assertEqual(self.call(path + f"/spectate?after={spec['revision']}")[0], 204)
+
+        self.assertEqual(self.call(path + '/start', {'fill': True}, token)[0], 200)
+        status, host_view = self.call(path, token=token)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(host_view['hand']), 35)
+
+        status, spec_pass = self.call(path + '/spectate')
+        self.assertEqual(status, 200)
+        self.assertTrue(spec_pass['spectator'])
+        self.assertIsNone(spec_pass['you'])
+        self.assertEqual(spec_pass['phase'], 'pass')
+        self.assertEqual(spec_pass['hand'], [])
+        self.assertEqual(spec_pass['hint'], [])
+        self.assertEqual(spec_pass['received'], [])
+        self.assertIsNone(spec_pass['receiveFrom'])
+        self.assertEqual([p['count'] for p in spec_pass['players']], [35, 35, 35])
+        self.assertEqual(sum(len(ranks) for ranks in spec_pass['remaining'].values()), 105)
+
+        self.assertEqual(
+            self.call(path + '/pass', {'cards': [c['id'] for c in host_view['hand'][:3]]}, token)[0],
+            200,
+        )
+        deadline = time.monotonic() + 10
+        room = host_view
+        while room['lastTrick'] is None and time.monotonic() < deadline:
+            status, room = self.call(path, token=token)
+            self.assertEqual(status, 200)
+            if room['lastTrick'] is not None:
+                break
+            if room['phase'] == 'play' and room['turn'] == 0:
+                status, room = self.call(path + '/play', {
+                    'cards': room['hint'], 'revision': room['revision'],
+                }, token)
+                self.assertEqual(status, 200)
+            else:
+                time.sleep(0.02)
+        self.assertIsNotNone(room['lastTrick'])
+
+        status, spec_play = self.call(path + '/spectate')
+        self.assertEqual(status, 200)
+        self.assertEqual(spec_play['hand'], [])
+        self.assertEqual(spec_play['lastTrick'], room['lastTrick'])
+
+        status, spec_history = self.call(path + '/spectate/history')
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(len(spec_history['entries']), 1)
+        # Authenticated endpoints still reject unauthenticated requests.
+        self.assertEqual(self.call(path)[0], 401)
+        self.assertEqual(self.call(path + '/history')[0], 401)
+
+    def test_long_poll_wakes_immediately_on_room_update_and_times_out_cleanly(self):
+        status, host = self.call('/api/rooms', {'name': '长轮询房主'})
+        self.assertEqual(status, 200)
+        code = host['state']['code']
+        token = host['token']
+        rev = host['state']['revision']
+        path = '/api/rooms/' + code
+
+        # Short timeout returns 204 when no change happens.
+        t0 = time.monotonic()
+        status, body = self.call(f'{path}?after={rev}&wait=0.15', token=token)
+        elapsed = time.monotonic() - t0
+        self.assertEqual((status, body), (204, b''))
+        self.assertGreaterEqual(elapsed, 0.1)
+
+        # Long poll wakes promptly when another client updates the room.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            waiter = pool.submit(self.call, f'{path}?after={rev}&wait=5', None, token)
+            spec_waiter = pool.submit(self.call, f'{path}/spectate?after={rev}&wait=5')
+            time.sleep(0.08)
+            t_join = time.monotonic()
+            join_status, _ = self.call(f'{path}/join', {'name': '访客'})
+            self.assertEqual(join_status, 200)
+            p_status, p_view = waiter.result(timeout=4)
+            s_status, s_view = spec_waiter.result(timeout=4)
+            wake_delay = time.monotonic() - t_join
+        self.assertEqual(p_status, 200)
+        self.assertEqual(s_status, 200)
+        self.assertGreater(p_view['revision'], rev)
+        self.assertGreater(s_view['revision'], rev)
+        self.assertLess(wake_delay, 1.0)
+
+    def test_two_rooms_run_concurrently_without_blocking_each_other(self):
+        rooms = []
+        for idx in range(2):
+            status, host = self.call('/api/rooms', {'name': f'并发房{idx}', 'capacity': 3})
+            self.assertEqual(status, 200)
+            code = host['state']['code']
+            token = host['token']
+            path = '/api/rooms/' + code
+            status, started = self.call(path + '/start', {'fill': True}, token)
+            self.assertEqual(status, 200)
+            status, passed = self.call(
+                path + '/pass', {'cards': [c['id'] for c in started['hand'][:3]]}, token,
+            )
+            self.assertEqual(status, 200)
+            rooms.append((path, token))
+
+        def finish_one_trick(path: str, token: str):
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                status, view = self.call(path, token=token)
+                self.assertEqual(status, 200)
+                if view['lastTrick'] is not None:
+                    return view
+                if view['phase'] == 'play' and view['turn'] == 0:
+                    status, view = self.call(
+                        path + '/play', {'cards': view['hint'], 'revision': view['revision']}, token,
+                    )
+                    self.assertEqual(status, 200)
+                    if view['lastTrick'] is not None:
+                        return view
+                else:
+                    time.sleep(0.02)
+            self.fail(f'Room {path} did not complete first trick in time')
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(finish_one_trick, path, token) for path, token in rooms]
+            results = [f.result(timeout=20) for f in futures]
+        for view in results:
+            self.assertIsNotNone(view['lastTrick'])
+
+    def test_idle_room_ttl_keeps_visited_room_alive_and_deletes_abandoned_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / 'rooms'
+            srv = GameServer(
+                ('127.0.0.1', 0),
+                computer_delay=0.5,
+                state_path=state_dir,
+                save_debounce=0.05,
+                save_max_delay=0.1,
+                room_ttl=0.35,
+            )
+            th = threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
+            th.start()
+            base_url = f'http://127.0.0.1:{srv.server_port}'
+
+            def call_url(path, data=None, token=None):
+                headers = {}
+                if token:
+                    headers['Authorization'] = f'Bearer {token}'
+                body = None
+                if data is not None:
+                    headers['Content-Type'] = 'application/json'
+                    body = json.dumps(data).encode()
+                req = Request(base_url + path, headers=headers, data=body)
+                try:
+                    resp = urlopen(req, timeout=5)
+                except HTTPError as err:
+                    resp = err
+                with resp:
+                    raw = resp.read()
+                    return resp.status, json.loads(raw) if raw else None
+
+            try:
+                _, active = call_url('/api/rooms', {'name': '有人看'})
+                _, idle = call_url('/api/rooms', {'name': '没人看'})
+                active_code, active_tok = active['state']['code'], active['token']
+                idle_code = idle['state']['code']
+
+                # Wait for initial per-room files to be persisted.
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    if (state_dir / f'{active_code}.json').is_file() and (state_dir / f'{idle_code}.json').is_file():
+                        break
+                    time.sleep(0.02)
+                self.assertTrue((state_dir / f'{active_code}.json').is_file())
+                self.assertTrue((state_dir / f'{idle_code}.json').is_file())
+
+                # Keep visiting `active_code` while leaving `idle_code` untouched past TTL.
+                for _ in range(4):
+                    time.sleep(0.12)
+                    status, _ = call_url(f'/api/rooms/{active_code}', token=active_tok)
+                    self.assertEqual(status, 200)
+
+                # Force an expiry check and verify abandoned room is removed from memory and disk.
+                with srv.lock:
+                    srv._expire_rooms_locked(force=True)
+                self.assertEqual(call_url(f'/api/rooms/{active_code}', token=active_tok)[0], 200)
+                self.assertEqual(call_url(f'/api/rooms/{idle_code}/spectate')[0], 404)
+
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline and (state_dir / f'{idle_code}.json').exists():
+                    time.sleep(0.02)
+                self.assertTrue((state_dir / f'{active_code}.json').is_file())
+                self.assertFalse((state_dir / f'{idle_code}.json').exists())
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                th.join(timeout=5)
 
 
 if __name__ == '__main__':

@@ -7,6 +7,11 @@ Type=simple
 DynamicUser=yes
 StateDirectory=two-heart
 WorkingDirectory=/opt/two-heart/current
+Environment=PYTHONUNBUFFERED=1
+Environment=OMP_NUM_THREADS=1
+Environment=OPENBLAS_NUM_THREADS=1
+Environment=MKL_NUM_THREADS=1
+Environment=NUMEXPR_NUM_THREADS=1
 ExecStart=/usr/bin/python3 -B -m two_heart.server --host 127.0.0.1 --port 8787
 Restart=on-failure
 RestartSec=2

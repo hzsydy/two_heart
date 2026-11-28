@@ -50,11 +50,19 @@
           <div class="join-field">
             <input id="room-code" name="room" placeholder="6 位房间码" data-i18n-placeholder="roomCodePlaceholder" maxlength="6" autocomplete="off" autocapitalize="characters" spellcheck="false">
             <button type="submit" id="join-room" name="entry" value="join" class="button secondary" data-i18n="join">加入</button>
+            <button type="submit" id="spectate-room" name="entry" value="spectate" class="button secondary" data-i18n="spectate">观战</button>
           </div>
           <p id="entry-error" class="error" role="alert" hidden></p>
         </form>
         <button type="button" id="clear-invite" class="button quiet" data-i18n="home" hidden>返回大厅</button>
         <button type="button" id="resume-room" class="button quiet" hidden></button>
+        <section id="room-list-section" class="room-list-section" aria-labelledby="room-list-heading">
+          <div class="room-list-header">
+            <h3 id="room-list-heading" data-i18n="spectateOtherRooms">观战其他房间</h3>
+            <button type="button" id="refresh-rooms" class="button quiet compact" data-i18n="refresh">刷新</button>
+          </div>
+          <div id="room-list" class="room-list"></div>
+        </section>
         <p id="ai-version" class="ai-version" hidden></p>
       </div>
     </section>
@@ -63,7 +71,7 @@
       <div class="room-header">
         <div>
           <p class="eyebrow" id="room-kicker">联机牌桌</p>
-          <h1><span data-i18n="room">房间</span> <span id="room-title"></span></h1>
+          <h1><span data-i18n="room">房间</span> <span id="room-title"></span> <span id="spectator-badge" class="spectator-badge" data-i18n="spectating" hidden>观战中</span></h1>
         </div>
         <div class="room-actions">
           <span class="connection" id="connection" role="status">已连接</span>

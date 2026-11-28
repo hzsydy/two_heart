@@ -4,6 +4,7 @@ import json
 import math
 import random as py_random
 import struct
+import time
 import zlib
 from pathlib import Path
 from typing import Iterator, Sequence
@@ -300,7 +301,8 @@ def select_play_with_pimc(
     num_samples: int = 6,
     top_k: int = 6,
     prior_weight: float = 0.03,
-) -> list[int]:
+    return_logits: bool = False,
+) -> list[int] | tuple[list[int], Sequence[float] | None]:
     """Combine RL policy prior with exact last-trick / 1-trick PIMC lookahead using V_obs."""
     if use_np and np is not None:
         logits = play_scores_np(w, np.asarray(obs, dtype=np.float32), np.asarray(act_feats, dtype=np.float32))
@@ -308,12 +310,13 @@ def select_play_with_pimc(
         shifted = logits - max_l
         log_probs = shifted - math.log(float(np.sum(np.exp(shifted))))
     else:
-        return cands[0]
+        return (cands[0], None) if return_logits else cands[0]
 
     # Build shortlist: top policy candidates + guaranteed safe tactical anchors
     ranked_idxs = sorted(range(len(cands)), key=lambda i: float(logits[i]), reverse=True)
     if 'play.v_head.weight' not in w or num_samples <= 0 or top_k <= 1:
-        return cands[ranked_idxs[0]]
+        best_cand = cands[ranked_idxs[0]]
+        return (best_cand, logits) if return_logits else best_cand
     shortlist = ranked_idxs[:1]
 
     if plays:
@@ -436,7 +439,8 @@ def select_play_with_pimc(
         num_samples=num_samples,
     )
     if not worlds:
-        return cands[ranked_idxs[0]]
+        best_cand = cands[ranked_idxs[0]]
+        return (best_cand, logits) if return_logits else best_cand
     behind_seats = [
         (seat + step) % seat_count
         for step in range(1, seat_count - len(plays))
@@ -492,7 +496,8 @@ def select_play_with_pimc(
         values = play_obs_values_np(w, np.asarray(next_observations, dtype=np.float32))
         for (slot, weight), value in zip(value_weights, values):
             estimates[slot] += weight * float(value)
-    return cands[shortlist[max(range(len(shortlist)), key=estimates.__getitem__)]]
+    best_cand = cands[shortlist[max(range(len(shortlist)), key=estimates.__getitem__)]]
+    return (best_cand, logits) if return_logits else best_cand
 
 
 def _estimate_follow_win_prob(
@@ -866,7 +871,7 @@ class LightweightRLPolicy:
             hand, cands, plays, unseen_by_suit, opp_void_count, seat_count=seat_count,
         )
         if self.use_search:
-            chosen = select_play_with_pimc(
+            chosen, logits = select_play_with_pimc(
                 w=self.w,
                 obs=obs,
                 act_feats=act_feats,
@@ -884,8 +889,8 @@ class LightweightRLPolicy:
                 received_cards=received_cards,
                 unseen_by_suit=unseen_by_suit,
                 use_np=self.use_np,
+                return_logits=True,
             )
-            logits = None
         else:
             logits = self._play_scores(obs, act_feats)
             chosen = cands[max(range(len(cands)), key=lambda i: float(logits[i]))]
@@ -971,7 +976,8 @@ class LightweightRLPolicy:
         return chosen
 
 
-_POLICY_CACHE: dict[tuple[Path, bool, bool], tuple[float, LightweightRLPolicy]] = {}
+_POLICY_CACHE: dict[tuple[Path, bool, bool], tuple[float, float, LightweightRLPolicy]] = {}
+_POLICY_STAT_INTERVAL = 2.0
 
 
 def get_rl_policy(
@@ -982,13 +988,17 @@ def get_rl_policy(
 ) -> LightweightRLPolicy | None:
     """Lazy-load (and hot-reload if updated) unified 3-7 player RL weights if present."""
     path = Path(weights_path)
+    key = (path, use_search, use_guardrails)
+    now = time.monotonic()
+    cached = _POLICY_CACHE.get(key)
+    if cached is not None and now - cached[0] < _POLICY_STAT_INTERVAL:
+        return cached[2]
     if not path.is_file():
         return None
     mtime = path.stat().st_mtime
-    key = (path, use_search, use_guardrails)
-    cached = _POLICY_CACHE.get(key)
-    if cached is None or cached[0] != mtime:
+    if cached is None or cached[1] != mtime:
         policy = LightweightRLPolicy(path, use_search=use_search, use_guardrails=use_guardrails)
-        _POLICY_CACHE[key] = (mtime, policy)
+        _POLICY_CACHE[key] = (now, mtime, policy)
         return policy
-    return cached[1]
+    _POLICY_CACHE[key] = (now, mtime, cached[2])
+    return cached[2]

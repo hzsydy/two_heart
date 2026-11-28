@@ -265,6 +265,13 @@ def _matched_component(
 def strength(
     cards: list[int], suit: str, lead: list[int] | None = None,
 ) -> tuple[int, tuple[int, ...], int, int]:
+    if len(cards) == 1 and (lead is None or len(lead) == 1):
+        card = cards[0]
+        if suit != 'h' and DECK[card].is_joker:
+            return (2, (), 0, card_rank(card))
+        if card_suit(card) != suit:
+            return (0, (), 0, 0)
+        return (1, (0,), -1, card_rank(card))
     if suit != 'h':
         jokers = [card_rank(card) for card in cards if DECK[card].is_joker]
         if jokers:
