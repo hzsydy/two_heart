@@ -202,6 +202,14 @@ input::placeholder { color: #8ea097; }
 .divider::before, .divider::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 .join-field { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
 #clear-invite, #resume-room { margin-top: 12px; padding-left: 0; }
+.ai-version {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  font-size: .8125rem;
+  line-height: 1.5;
+}
 
 .room { padding: 26px 0 38px; }
 .room-header {

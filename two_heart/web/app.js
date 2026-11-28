@@ -3,6 +3,7 @@
 const byId = (id) => document.getElementById(id);
 const roomPattern = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/;
 const apiBase = new URL("./api/rooms", location.href);
+const infoUrl = new URL("./api/info", location.href);
 const ranks = { 11: "J", 12: "Q", 13: "K", 14: "A" };
 const suitOrder = ["s", "h", "c", "d"];
 const suits = { s: "♠", h: "♥", c: "♣", d: "♦" };
@@ -31,6 +32,7 @@ let historyEntries;
 let invitedRoom = "";
 let connected = true;
 let inviteCopied = false;
+let aiInfo = null;
 const shownErrors = new Map();
 
 function element(tag, className, content) {
@@ -76,6 +78,35 @@ function renderEntry() {
   const lastRoom = sessionStorage.getItem("two-heart:last-room");
   byId("resume-room").hidden = !lastRoom || !storedSession(lastRoom) || lastRoom === code;
   byId("resume-room").textContent = t("resume", { code: lastRoom || "" });
+  const versionNode = byId("ai-version");
+  if (!aiInfo) {
+    versionNode.hidden = true;
+  } else if (aiInfo.mode === "rl") {
+    const games = aiInfo.games ? Number(aiInfo.games).toLocaleString(locale === "zh" ? "zh-CN" : "en-US") : "—";
+    versionNode.textContent = t("aiVersionRL", {
+      version: aiInfo.version || "RL",
+      iter: aiInfo.iter ?? "—",
+      games,
+    });
+    versionNode.hidden = false;
+  } else {
+    versionNode.textContent = t("aiVersionHeuristic", { version: aiInfo.version || "Heuristic" });
+    versionNode.hidden = false;
+  }
+}
+
+async function loadServerInfo() {
+  try {
+    const response = await fetch(infoUrl, { cache: "no-store" });
+    if (!response.ok) return;
+    const data = await response.json();
+    if (data?.ai) {
+      aiInfo = data.ai;
+      renderEntry();
+    }
+  } catch {
+    // Non-fatal: keep version note hidden if info endpoint is unreachable.
+  }
 }
 
 function showHome(code = "", issue = null) {
@@ -841,4 +872,5 @@ const code = new URLSearchParams(location.search).get("room")?.toUpperCase();
 const invited = roomPattern.test(code || "") ? code : "";
 renderLanguage();
 showHome(invited);
+loadServerInfo();
 if (invited && storedSession(invited)) openRoom(invited, storedSession(invited));

@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .logic.game import GameError, RuleError, follow_suggestions
+from .logic.rl_policy import get_rl_policy
 from .rooms import ROOM_ALPHABET, RoomError, Rooms, score_limit, seat_capacity
 
 
@@ -125,6 +126,21 @@ class GameHandler(BaseHTTPRequestHandler):
                 return
             if url.path == '/healthz':
                 self.send_json(200, {'status': 'ok'})
+                return
+            if url.path == '/api/info':
+                policy = get_rl_policy()
+                if policy is not None:
+                    meta = policy.meta or {}
+                    ai_info = {
+                        'mode': 'rl',
+                        'version': 'RL v2',
+                        'iter': meta.get('iter'),
+                        'games': meta.get('total_games'),
+                        'seats': meta.get('seats', [3, 4, 5, 6, 7]),
+                    }
+                else:
+                    ai_info = {'mode': 'heuristic', 'version': 'Heuristic v1'}
+                self.send_json(200, {'ai': ai_info})
                 return
             match = ROOM_ROUTE.fullmatch(url.path)
             if not match or match[2] not in (None, 'history', 'suggest'):

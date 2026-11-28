@@ -443,6 +443,9 @@ class OnlineTests(unittest.TestCase):
 
     def test_three_clients_resume_exchange_and_play(self):
         self.assertEqual(self.call('/healthz'), (200, {'status': 'ok'}))
+        info_status, info_data = self.call('/api/info')
+        self.assertEqual(info_status, 200)
+        self.assertEqual(info_data['ai']['mode'], 'rl')
         self.assertIn(b'app.js', self.call('/')[1])
         status, host = self.call('/api/rooms', {'name': '房主', 'limit': 1})
         self.assertEqual(status, 200)
