@@ -161,23 +161,15 @@
     </section>
   </main>
 
-  <dialog id="rules" aria-labelledby="rules-title">
+  <dialog id="rules" class="rules-dialog" aria-labelledby="rules-title">
     <div class="dialog-heading">
-      <h2 id="rules-title" data-i18n="rules">游戏规则</h2>
+      <div>
+        <h2 id="rules-title" data-i18n="rules">游戏规则</h2>
+        <p class="dialog-subtitle" data-i18n="rulesSubtitle">两副牌 · 逆向拖拉机（降级）红心大战</p>
+      </div>
       <form method="dialog"><button class="button quiet" type="submit" data-i18n="close" autofocus>关闭</button></form>
     </div>
-    <dl class="rules-list">
-      <dt data-i18n="rulesDealTitle">发牌与换牌</dt>
-      <dd data-i18n="rulesDeal"></dd>
-      <dt data-i18n="rulesFollowTitle">领牌与跟牌</dt>
-      <dd data-i18n="rulesFollow"></dd>
-      <dt data-i18n="rulesRanksTitle">比牌与红心破门</dt>
-      <dd data-i18n="rulesRanks"></dd>
-      <dt data-i18n="rulesThrowTitle">甩牌</dt>
-      <dd data-i18n="rulesThrow"></dd>
-      <dt data-i18n="rulesScoreTitle">计分</dt>
-      <dd data-i18n="rulesScore"></dd>
-    </dl>
+    <div id="rules-body" class="rules-body"></div>
   </dialog>
 </body>
 </html>
