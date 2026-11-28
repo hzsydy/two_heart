@@ -365,6 +365,18 @@ html[lang="en"] .table-vacant h2 { font-size: clamp(1.05rem, 2.2vw, 1.55rem); }
 }
 .small-card.joker-face { display: inline-flex; justify-content: center; }
 .table-result, .challenge { text-align: center; color: #ffebbd; font-size: .9375rem; overflow-wrap: anywhere; }
+.early-end-banner {
+  display: inline-block;
+  margin-top: 8px;
+  padding: 5px 12px;
+  border: 1px solid #e9c47d80;
+  border-radius: 999px;
+  background: #1b3128de;
+  color: var(--gold);
+  font-size: .875rem;
+  font-weight: 650;
+  line-height: 1.4;
+}
 .challenge { margin-top: 7px; color: #ffd1a0; }
 .sidebar { display: grid; align-content: start; gap: 12px; }
 .lobby .score-panel { display: none; }
