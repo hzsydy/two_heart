@@ -1,8 +1,10 @@
 import json
 import os
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -386,6 +388,35 @@ class RulesTests(unittest.TestCase):
         self.assertGreater(room.history_version, previous['version'])
         self.assertEqual((room.round, room.pass_offset), (1, 1))
 
+    def test_rooms_persist_and_restore_across_restarts(self):
+        rooms = Rooms()
+        room, host = rooms.create({'name': '甲', 'limit': 150, 'capacity': 3})
+        room.change_computers(0, add=True)
+        room.start(0, 150)
+        room.submit_pass(0, room.players[0].hand[:3])
+        room.advance_computer()
+        room.set_autoplay(0, True)
+        expected_view = room.view(0)
+        expected_history = room.history_view()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / 'rooms.json'
+            rooms.save(state_file)
+
+            reloaded = Rooms()
+            self.assertEqual(reloaded.load(state_file), 1)
+            restored = reloaded.get(room.code)
+            self.assertEqual(restored.seat_for(host.token), 0)
+            self.assertEqual(restored.view(0), expected_view)
+            self.assertEqual(restored.history_view(), expected_history)
+            self.assertEqual(restored.turn_revision, room.turn_revision)
+            self.assertTrue(restored.players[0].autoplay)
+
+            # Corrupt file should not crash server startup.
+            state_file.write_text('{bad json', encoding='utf-8')
+            broken = Rooms()
+            self.assertEqual(broken.load(state_file), 0)
+
     def test_remaining_cards_list_all_unplayed_cards_by_suit(self):
         room = Room('AAAAAA', [Player(str(seat)) for seat in range(4)], 9999, capacity=4)
         self.assertEqual(room.view(0)['remaining'], {suit: [] for suit in SUITS})
@@ -667,6 +698,69 @@ class OnlineTests(unittest.TestCase):
         status, issue = self.call(path + '/start', {}, token)
         self.assertEqual((status, issue['code'], issue['values']), (400, 'morePlayers', {'count': 1}))
         self.assertTrue(issue['error'])
+
+    def test_server_restart_preserves_active_room_and_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / 'rooms.json'
+
+            def start_server():
+                srv = GameServer(('127.0.0.1', 0), computer_delay=0, state_path=state_file)
+                th = threading.Thread(target=srv.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True)
+                th.start()
+                return srv, th, f'http://127.0.0.1:{srv.server_port}'
+
+            def call_url(base_url, path, data=None, token=None):
+                headers = {}
+                if token:
+                    headers['Authorization'] = f'Bearer {token}'
+                body = None
+                if data is not None:
+                    headers['Content-Type'] = 'application/json'
+                    body = json.dumps(data).encode()
+                req = Request(base_url + path, headers=headers, data=body)
+                with urlopen(req, timeout=8) as resp:
+                    raw = resp.read()
+                    return resp.status, json.loads(raw) if raw else None
+
+            srv1, th1, url1 = start_server()
+            try:
+                status, created = call_url(url1, '/api/rooms', {'name': '重启测试'})
+                self.assertEqual(status, 200)
+                code = created['state']['code']
+                token = created['token']
+                call_url(url1, f'/api/rooms/{code}/addbot', {}, token)
+                status, started = call_url(url1, f'/api/rooms/{code}/start', {}, token)
+                self.assertEqual(started['phase'], 'pass')
+                call_url(
+                    url1, f'/api/rooms/{code}/pass',
+                    {'cards': [c['id'] for c in started['hand'][:3]]}, token,
+                )
+                # Wait for bots to pass and advance until it is the human's turn so state is quiescent.
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    _, st = call_url(url1, f'/api/rooms/{code}', token=token)
+                    if st['phase'] == 'play' and st['turn'] == 0:
+                        break
+                    time.sleep(0.02)
+                self.assertEqual((st['phase'], st['turn']), ('play', 0))
+            finally:
+                srv1.shutdown()
+                srv1.server_close()
+                th1.join(timeout=5)
+
+            # Start a brand new server instance pointing to the same state_file.
+            srv2, th2, url2 = start_server()
+            try:
+                status, resumed = call_url(url2, f'/api/rooms/{code}', token=token)
+                self.assertEqual(status, 200)
+                self.assertEqual(resumed['code'], code)
+                self.assertEqual(resumed['phase'], 'play')
+                self.assertEqual(resumed['revision'], st['revision'])
+                self.assertEqual(resumed['hand'], st['hand'])
+            finally:
+                srv2.shutdown()
+                srv2.server_close()
+                th2.join(timeout=5)
 
 
 if __name__ == '__main__':

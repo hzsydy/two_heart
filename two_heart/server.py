@@ -3,7 +3,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
+import signal
 import threading
 import time
 from http import HTTPStatus
@@ -31,26 +33,50 @@ MAX_BODY = 4096
 class GameServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, address: tuple[str, int], *, computer_delay: float = 0.7):
+    def __init__(
+        self,
+        address: tuple[str, int],
+        *,
+        computer_delay: float = 0.7,
+        state_path: str | Path | None = None,
+    ):
         self.rooms = Rooms()
         self.lock = threading.Lock()
         self.computer_delay = computer_delay
+        self.state_path = Path(state_path) if state_path else None
+        if self.state_path is not None:
+            restored = self.rooms.load(self.state_path)
+            if restored:
+                logging.info('Restored %d room(s) from %s', restored, self.state_path)
         self.assets = {
             route: ((WEB_ROOT / filename).read_bytes(), media_type)
             for route, (filename, media_type) in ASSETS.items()
         }
         super().__init__(address, GameHandler)
 
+    def save_state(self) -> None:
+        if self.state_path is None:
+            return
+        try:
+            self.rooms.save(self.state_path)
+        except Exception:
+            logging.exception('Failed to persist room state to %s', self.state_path)
+
     def service_actions(self) -> None:
         with self.lock:
             now = time.monotonic()
+            changed = False
             for room in self.rooms.rooms.values():
                 if now - room.updated_at >= self.computer_delay:
+                    before = room.revision
                     try:
                         room.advance_computer()
+                        changed |= room.revision != before
                     except Exception:
                         logging.exception('Computer turn failed in room %s', room.code)
                         room.updated_at = now
+            if changed:
+                self.save_state()
 
 
 class GameHandler(BaseHTTPRequestHandler):
@@ -173,6 +199,7 @@ class GameHandler(BaseHTTPRequestHandler):
             data = self.input_json()
             with self.server.lock:
                 response = self.apply_action(path, data)
+                self.server.save_state()
             self.send_json(200 if response is not None else 204, response)
         except RoomError as error:
             self.send_error_message(error.status, error)
@@ -231,17 +258,36 @@ class GameHandler(BaseHTTPRequestHandler):
         super().log_request(code, size)
 
 
+def default_state_path() -> Path | None:
+    explicit = os.environ.get('TWO_HEART_STATE_FILE')
+    if explicit:
+        return Path(explicit)
+    state_dir = os.environ.get('STATE_DIRECTORY')
+    if state_dir:
+        return Path(state_dir.split(os.pathsep)[0]) / 'rooms.json'
+    return None
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description='Run the Two Heart game server.')
     parser.add_argument('--host', default='127.0.0.1')
     parser.add_argument('--port', default=8787, type=int)
+    parser.add_argument('--state-file', type=Path, default=default_state_path())
     args = parser.parse_args()
-    with GameServer((args.host, args.port)) as server:
+    with GameServer((args.host, args.port), state_path=args.state_file) as server:
+        def _stop(_signum: int, _frame: object) -> None:
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+        if hasattr(signal, 'SIGTERM'):
+            signal.signal(signal.SIGTERM, _stop)
         print(f'Two Heart is listening on http://{args.host}:{server.server_port}/', flush=True)
         try:
             server.serve_forever(poll_interval=0.2)
         except KeyboardInterrupt:
             pass
+        finally:
+            with server.lock:
+                server.save_state()
 
 
 if __name__ == '__main__':

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import json
+import logging
+import os
 import secrets
 import time
 from collections import deque
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from .logic.computer import pass_cards as computer_pass, play_cards as computer_play
 from .logic.game import (
@@ -43,6 +47,33 @@ class Player:
     @property
     def automated(self) -> bool:
         return self.computer or self.autoplay
+
+    def to_dict(self) -> dict:
+        return {
+            'name': self.name,
+            'token': self.token,
+            'hand': list(self.hand),
+            'passed': list(self.passed) if self.passed is not None else None,
+            'score': self.score,
+            'total': self.total,
+            'added': self.added,
+            'computer_number': self.computer_number,
+            'autoplay': self.autoplay,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> Player:
+        return cls(
+            name=data['name'],
+            token=data['token'],
+            hand=list(data.get('hand', [])),
+            passed=list(data['passed']) if data.get('passed') is not None else None,
+            score=int(data.get('score', 0)),
+            total=int(data.get('total', 0)),
+            added=int(data.get('added', 0)),
+            computer_number=data.get('computer_number'),
+            autoplay=bool(data.get('autoplay', False)),
+        )
 
 
 @dataclass
@@ -368,6 +399,56 @@ class Room:
             'entries': [trick_view(trick) for trick in reversed(self.history)],
         }
 
+    def to_dict(self, *, now_mono: float, now_wall: float) -> dict:
+        age = max(0.0, now_mono - self.updated_at)
+        return {
+            'code': self.code,
+            'players': [player.to_dict() for player in self.players],
+            'limit': self.limit,
+            'capacity': self.capacity,
+            'updated_at_wall': now_wall - age,
+            'revision': self.revision,
+            'turn_revision': self.turn_revision,
+            'phase': self.phase,
+            'round': self.round,
+            'trick_number': self.trick_number,
+            'turn': self.turn,
+            'hearts_broken': self.hearts_broken,
+            'plays': self.plays,
+            'last_trick': self.last_trick,
+            'challenge': self.challenge,
+            'shooter': self.shooter,
+            'early_end': self.early_end,
+            'history': list(self.history),
+            'history_version': self.history_version,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict, *, now_mono: float, now_wall: float) -> Room:
+        age = max(0.0, now_wall - float(data.get('updated_at_wall', now_wall)))
+        room = cls(
+            code=data['code'],
+            players=[Player.from_dict(p) for p in data['players']],
+            limit=int(data['limit']),
+            capacity=int(data.get('capacity', 3)),
+            updated_at=now_mono - age,
+            revision=int(data.get('revision', 1)),
+            phase=data.get('phase', 'lobby'),
+            round=int(data.get('round', 0)),
+            trick_number=int(data.get('trick_number', 0)),
+            turn=data.get('turn'),
+            hearts_broken=bool(data.get('hearts_broken', False)),
+            plays=list(data.get('plays', [])),
+            last_trick=data.get('last_trick'),
+            challenge=data.get('challenge'),
+            shooter=data.get('shooter'),
+            early_end=bool(data.get('early_end', False)),
+            history=deque(data.get('history', []), maxlen=MAX_HISTORY),
+            history_version=int(data.get('history_version', 0)),
+        )
+        room.turn_revision = int(data.get('turn_revision', room.revision))
+        return room
+
 
 def plays_view(plays: list[dict]) -> list[dict]:
     return [{'seat': play['seat'], 'cards': [card_view(card) for card in play['cards']]} for play in plays]
@@ -406,6 +487,45 @@ class Rooms:
         cutoff = time.monotonic() - ROOM_TTL
         for code in [code for code, room in self.rooms.items() if room.updated_at < cutoff]:
             del self.rooms[code]
+
+    def save(self, path: str | Path) -> None:
+        self.expire()
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        payload = {
+            'version': 1,
+            'rooms': [
+                room.to_dict(now_mono=now_mono, now_wall=now_wall)
+                for room in self.rooms.values()
+            ],
+        }
+        tmp = target.with_name(f'{target.name}.tmp.{os.getpid()}')
+        with tmp.open('w', encoding='utf-8') as handle:
+            json.dump(payload, handle, ensure_ascii=False, separators=(',', ':'))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, target)
+
+    def load(self, path: str | Path) -> int:
+        source = Path(path)
+        if not source.is_file():
+            return 0
+        try:
+            data = json.loads(source.read_text(encoding='utf-8'))
+            now_mono = time.monotonic()
+            now_wall = time.time()
+            restored = 0
+            for item in data.get('rooms', []):
+                room = Room.from_dict(item, now_mono=now_mono, now_wall=now_wall)
+                if now_mono - room.updated_at < ROOM_TTL:
+                    self.rooms[room.code] = room
+                    restored += 1
+            return restored
+        except Exception:
+            logging.exception('Failed to load persisted rooms from %s', source)
+            return 0
 
     def get(self, code: str) -> Room:
         self.expire()
