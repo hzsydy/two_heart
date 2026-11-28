@@ -699,31 +699,71 @@ function renderRules() {
     summary.append(element("span", "rule-pill", t(key)));
   }
 
-  // 1. Deal, Pass & Trick flow
+  function makeMiniRow(roleKey, cards, tagKey, win = false) {
+    const line = element("div", `rule-row${win ? " win" : ""}`);
+    line.append(
+      element("span", "rule-role", t(roleKey)),
+      ruleCards(cards),
+      element("span", `rule-tag${win ? " win" : ""}`, t(tagKey)),
+    );
+    return line;
+  }
+
+  function makeDemoStrip(items) {
+    const demo = element("div", "rule-follow-demo");
+    for (const item of items) {
+      const chip = element("div", `rule-demo-chip${item.kind ? ` ${item.kind}` : ""}`);
+      chip.append(element("span", "rule-demo-label", t(item.label)));
+      if (item.cards) chip.append(ruleCards(item.cards));
+      if (item.text) chip.append(element("span", "rule-demo-text", t(item.text)));
+      demo.append(chip);
+    }
+    return demo;
+  }
+
+  // 1. Game flow (3 visual cards: pass rotation, opening club 2, sample trick)
   const dealSection = element("section", "rule-section");
   dealSection.append(
     element("h3", "", t("rulesDealTitle")),
-    element("p", "rule-desc", t("rulesDeal")),
+    element("p", "rule-desc", t("rulesDealShort")),
   );
-  const dealVisual = element("div", "rule-deal-visual");
-  const passFlow = element("div", "rule-pass-flow");
-  const passSteps = [
-    ["rulesPassStep1", "rulesPassLeft1"],
-    ["rulesPassStep2", "rulesPassLeft2"],
-    ["rulesPassStep3", "rulesPassRight1"],
-  ];
-  passSteps.forEach(([stepKey, dirKey], idx) => {
-    const chip = element("div", "rule-flow-step");
-    chip.append(element("small", "", t(stepKey)), element("strong", "", t(dirKey)));
-    passFlow.append(chip);
-    if (idx < passSteps.length - 1) passFlow.append(element("span", "rule-arrow", "→"));
-  });
-  const opening = element("div", "rule-opening");
-  opening.append(ruleCards([["c", 2]]), element("span", "", t("rulesOpeningLead")));
-  dealVisual.append(passFlow, opening);
-  dealSection.append(dealVisual);
+  const flowGrid = element("div", "rule-flow-grid");
 
-  // 2. Mandatory Follow Rules (dedicated newcomer-friendly section!)
+  const passBox = element("div", "rule-visual-box");
+  passBox.append(element("span", "rule-box-title", t("rulesFlowPassTitle")));
+  const passFlow = element("div", "rule-pass-flow");
+  ["rulesPassStep1", "rulesPassStep2", "rulesPassStep3"].forEach((key, idx) => {
+    passFlow.append(element("span", "rule-flow-badge", t(key)));
+    if (idx < 2) passFlow.append(element("span", "rule-arrow", "→"));
+  });
+  passBox.append(passFlow);
+
+  const openBox = element("div", "rule-visual-box");
+  openBox.append(element("span", "rule-box-title", t("rulesFlowOpenTitle")));
+  const openRow = element("div", "rule-inline-visual");
+  openRow.append(ruleCards([["c", 2]]), element("span", "rule-arrow", "→"), element("span", "rule-mini-note", t("rulesOpeningLead")));
+  openBox.append(openRow);
+
+  const trickBox = element("div", "rule-visual-box rule-visual-wide");
+  trickBox.append(element("span", "rule-box-title", t("rulesFlowTrickTitle")));
+  const trickStrip = element("div", "rule-trick-strip");
+  trickStrip.append(
+    element("span", "rule-mini-chip", t("rulesRoleLead")),
+    ruleCards([["c", 2]]),
+    element("span", "rule-arrow", "→"),
+    element("span", "rule-mini-chip", t("rulesRoleA")),
+    ruleCards([["c", 9]]),
+    element("span", "rule-arrow", "→"),
+    element("span", "rule-mini-chip win", t("rulesRoleB")),
+    ruleCards([["c", 12]]),
+    element("span", "rule-tag win", t("rulesFlowTrickWin")),
+  );
+  trickBox.append(trickStrip);
+
+  flowGrid.append(passBox, openBox, trickBox);
+  dealSection.append(flowGrid);
+
+  // 2. Mandatory Follow Rules (each of the 3 rules has its own visual card example!)
   const mustFollowSection = element("section", "rule-section");
   mustFollowSection.append(element("h3", "", t("rulesMustFollowTitle")));
   const obligationList = element("div", "rule-obligations");
@@ -731,44 +771,69 @@ function renderRules() {
   const ob1 = element("div", "rule-obligation");
   ob1.append(
     element("strong", "", t("rulesFollowSuitTitle")),
-    element("p", "rule-desc", t("rulesFollowSuitDesc")),
+    makeDemoStrip([
+      { label: "rulesFollowExLead", cards: [["s", 8], ["s", 8]] },
+      { label: "rulesFollowExHand", cards: [["s", 5], ["h", 14], ["d", 13]] },
+      { label: "rulesSuitOk", cards: [["s", 5], ["h", 14]], kind: "ok" },
+      { label: "rulesSuitNo", cards: [["h", 14], ["d", 13]], kind: "bad" },
+    ]),
   );
 
   const ob2 = element("div", "rule-obligation");
   ob2.append(
     element("strong", "", t("rulesFollowPairTitle")),
-    element("p", "rule-desc", t("rulesFollowPairDesc")),
+    makeDemoStrip([
+      { label: "rulesFollowExLead", cards: [["s", 3], ["s", 3], ["s", 4], ["s", 4]] },
+      { label: "rulesFollowExHand", cards: [["s", 5], ["s", 6], ["s", 8], ["s", 8], ["s", 10], ["s", 10]] },
+      { label: "rulesFollowExOk", cards: [["s", 8], ["s", 8], ["s", 10], ["s", 10]], kind: "ok" },
+      { label: "rulesFollowExNo", cards: [["s", 8], ["s", 8], ["s", 5], ["s", 6]], kind: "bad" },
+    ]),
   );
-  const pairDemo = element("div", "rule-follow-demo");
-  const demoItems = [
-    { label: "rulesFollowExLead", cards: [["s", 3], ["s", 3], ["s", 4], ["s", 4]], kind: "" },
-    { label: "rulesFollowExHand", cards: [["s", 5], ["s", 6], ["s", 8], ["s", 8], ["s", 10], ["s", 10]], kind: "" },
-    { label: "rulesFollowExOk", cards: [["s", 8], ["s", 8], ["s", 10], ["s", 10]], kind: "ok" },
-    { label: "rulesFollowExNo", cards: [["s", 8], ["s", 8], ["s", 5], ["s", 6]], kind: "bad" },
-  ];
-  for (const item of demoItems) {
-    const chip = element("div", `rule-demo-chip${item.kind ? ` ${item.kind}` : ""}`);
-    chip.append(element("span", "rule-demo-label", t(item.label)), ruleCards(item.cards));
-    pairDemo.append(chip);
-  }
-  ob2.append(pairDemo);
 
   const ob3 = element("div", "rule-obligation");
-  ob3.append(
-    element("strong", "", t("rulesBreakHeartTitle")),
-    element("p", "rule-desc", t("rulesBreakHeartDesc")),
-  );
+  ob3.append(element("strong", "", t("rulesBreakHeartTitle")));
+  const heartFlow = element("div", "rule-throw-flow");
+  const h1 = element("div", "rule-demo-chip bad");
+  h1.append(element("span", "rule-demo-label", t("rulesHeartLocked")), ruleCards([["h", 4]]));
+  const h2 = element("div", "rule-demo-chip");
+  h2.append(element("span", "rule-demo-label", t("rulesHeartBreak")), ruleCards([["h", 9]]));
+  const h3 = element("div", "rule-demo-chip ok");
+  h3.append(element("span", "rule-demo-label", t("rulesHeartOpen")), ruleCards([["h", 4]]));
+  heartFlow.append(h1, element("span", "rule-arrow", "→"), h2, element("span", "rule-arrow", "→"), h3);
+  ob3.append(heartFlow);
 
   obligationList.append(ob1, ob2, ob3);
   mustFollowSection.append(obligationList);
 
-  // 3. Ranks & Hand strength ladder
+  // 3. Ranks & Hand strength (visual rank strip + hand-type ladder + 2 mini examples)
   const rankSection = element("section", "rule-section");
   rankSection.append(
     element("h3", "", t("rulesRanksTitle")),
-    element("p", "rule-desc rule-rank-order", t("rulesRankOrder")),
     element("p", "rule-desc", t("rulesRanksLead")),
   );
+
+  const stripWrap = element("div", "rule-ladder-wrap");
+  stripWrap.append(element("div", "rule-ladder-caption", t("rulesRankStripLabel")));
+  const strip = element("div", "rule-rank-strip");
+  const rankSequence = [
+    ["s", 2], ["s", 3], null, ["s", 9], ["s", 10], ["s", 11], ["s", 12], ["s", 13], ["s", 14], ["h", 15], ["h", 16],
+  ];
+  rankSequence.forEach((entry, idx) => {
+    if (entry === null) {
+      strip.append(element("span", "rule-ellipsis", "…"));
+    } else {
+      const card = { suit: entry[0], rank: entry[1] };
+      const face = cardFace(card);
+      face.classList.add("small-card", "rule-card", "rule-rank-chip");
+      face.classList.toggle("red", redCard(card));
+      strip.append(face);
+    }
+    if (idx < rankSequence.length - 1 && entry !== null && rankSequence[idx + 1] !== null) {
+      strip.append(element("span", "rule-lt-sm", "<"));
+    }
+  });
+  stripWrap.append(strip);
+
   const ladderWrap = element("div", "rule-ladder-wrap");
   ladderWrap.append(element("div", "rule-ladder-caption", t("rulesLadderHint")));
   const ladder = element("div", "rule-ladder");
@@ -786,13 +851,31 @@ function renderRules() {
     if (idx < rungs.length - 1) ladder.append(element("span", "rule-lt", "<"));
   });
   ladderWrap.append(ladder);
-  const notes = element("div", "rule-notes");
-  for (const key of ["rulesNoteTie", "rulesNoteDiscard", "rulesNoteJokerHeart"]) {
-    notes.append(element("span", "rule-note-chip", t(key)));
-  }
-  rankSection.append(ladderWrap, notes);
 
-  // 4. Multi-card comparison examples
+  const miniPairGrid = element("div", "rule-mini-grid");
+  const tieCase = element("article", "rule-case");
+  tieCase.append(
+    element("h4", "", t("rulesMiniTieTitle")),
+    element("div", "rule-case-rows"),
+  );
+  tieCase.lastChild.append(
+    makeMiniRow("rulesRoleA", [["s", 12]], "rulesMiniTieFirst", false),
+    makeMiniRow("rulesRoleB", [["s", 12]], "rulesMiniTieLater", true),
+  );
+  const jokerCase = element("article", "rule-case");
+  jokerCase.append(
+    element("h4", "", t("rulesMiniJokerTitle")),
+    element("div", "rule-case-rows"),
+  );
+  jokerCase.lastChild.append(
+    makeMiniRow("rulesMiniJokerLead", [["s", 14]], "rulesStepSingle", false),
+    makeMiniRow("rulesRoleA", [["h", 16]], "rulesMiniJokerWin", true),
+  );
+  miniPairGrid.append(tieCase, jokerCase);
+
+  rankSection.append(stripWrap, ladderWrap, miniPairGrid);
+
+  // 4. Multi-card comparison examples (3 crisp visual cases!)
   const followSection = element("section", "rule-section");
   followSection.append(
     element("h3", "", t("rulesFollowTitle")),
@@ -802,20 +885,27 @@ function renderRules() {
   const cases = [
     {
       title: "rulesEx1Title",
-      note: "rulesEx1Note",
       rows: [
-        { role: "rulesRoleLead", cards: [["s", 2], ["s", 2], ["s", 3], ["s", 3]], tag: "rulesBadgeTractor" },
-        { role: "rulesRoleA", cards: [["s", 4], ["s", 5], ["s", 9], ["s", 9]], tag: "rulesBadgeOnePair" },
-        { role: "rulesRoleB", cards: [["s", 3], ["s", 4], ["d", 5], ["d", 6]], tag: "rulesBadgeNoPair", win: true },
+        ["rulesRoleLead", [["s", 2], ["s", 2], ["s", 3], ["s", 3]], "rulesBadgeTractor", false],
+        ["rulesRoleA", [["s", 4], ["s", 5], ["s", 9], ["s", 9]], "rulesBadgeOnePair", false],
+        ["rulesRoleB", [["s", 3], ["s", 4], ["d", 5], ["d", 6]], "rulesBadgeNoPair", true],
       ],
     },
     {
       title: "rulesEx2Title",
-      note: "rulesEx2Note",
       rows: [
-        { role: "rulesRoleLead", cards: [["c", 4], ["c", 5]], tag: "rulesBadgeTwoSingles" },
-        { role: "rulesRoleA", cards: [["s", 12], ["s", 12]], tag: "rulesBadgeDiscardPts" },
-        { role: "rulesRoleB", cards: [["c", 13], ["c", 13]], tag: "rulesBadgeAsSingle", win: true },
+        ["rulesRoleLead", [["s", 2], ["s", 2], ["s", 3], ["s", 3]], "rulesBadgeTractor", false],
+        ["rulesRoleA", [["s", 12], ["s", 12], ["d", 5], ["d", 6]], "rulesBadgeNoSingle", false],
+        ["rulesRoleB", [["s", 4], ["s", 5], ["s", 9], ["s", 9]], "rulesBadgeSingle5", false],
+        ["rulesRoleC", [["s", 4], ["s", 13], ["s", 8], ["s", 8]], "rulesBadgeSingleK", true],
+      ],
+    },
+    {
+      title: "rulesEx3Title",
+      rows: [
+        ["rulesRoleLead", [["c", 4], ["c", 5]], "rulesBadgeTwoSingles", false],
+        ["rulesRoleA", [["s", 12], ["s", 12]], "rulesBadgeDiscardPts", false],
+        ["rulesRoleB", [["c", 13], ["c", 13]], "rulesBadgeAsSingle", true],
       ],
     },
   ];
@@ -823,41 +913,37 @@ function renderRules() {
     const box = element("article", "rule-case");
     box.append(element("h4", "", t(item.title)));
     const list = element("div", "rule-case-rows");
-    for (const row of item.rows) {
-      const line = element("div", `rule-row${row.win ? " win" : ""}`);
-      line.append(
-        element("span", "rule-role", t(row.role)),
-        ruleCards(row.cards),
-        element("span", `rule-tag${row.win ? " win" : ""}`, t(row.tag)),
-      );
-      list.append(line);
+    for (const [role, cards, tag, win] of item.rows) {
+      list.append(makeMiniRow(role, cards, tag, win));
     }
-    box.append(list, element("p", "rule-case-note", t(item.note)));
+    box.append(list);
     examples.append(box);
   }
   followSection.append(examples);
 
-  // 5. Throws
+  // 5. Throws (success + failure visual diagram)
   const throwSection = element("section", "rule-section");
   throwSection.append(
     element("h3", "", t("rulesThrowTitle")),
     element("p", "rule-desc", t("rulesThrow")),
   );
   const throwFlow = element("div", "rule-throw-flow");
-  const throwSteps = [
-    { label: "rulesThrowLead", cards: [["s", 3], ["s", 3], ["s", 4], ["s", 4], ["s", 6], ["s", 6]] },
-    { label: "rulesThrowChallenge", cards: [["s", 5], ["s", 5]], warn: true },
-    { label: "rulesThrowForced", cards: [["s", 6]], accent: true },
-  ];
-  throwSteps.forEach((step, idx) => {
-    const card = element("div", `rule-throw-step${step.warn ? " warn" : ""}${step.accent ? " accent" : ""}`);
-    card.append(element("span", "rule-throw-label", t(step.label)), ruleCards(step.cards));
-    throwFlow.append(card);
-    if (idx < throwSteps.length - 1) throwFlow.append(element("span", "rule-arrow", idx === 0 ? "⚡" : "→"));
-  });
+  const tLead = element("div", "rule-throw-step");
+  tLead.append(element("span", "rule-throw-label", t("rulesThrowLead")), ruleCards([["s", 3], ["s", 3], ["s", 4], ["s", 4], ["s", 6], ["s", 6]]));
+  const tBranches = element("div", "rule-throw-branches");
+  const tOk = element("div", "rule-demo-chip ok");
+  tOk.append(element("span", "rule-demo-label", t("rulesThrowPassLabel")), element("span", "rule-demo-text", t("rulesThrowPassRes")));
+  const tFail = element("div", "rule-throw-fail");
+  const tChall = element("div", "rule-demo-chip bad");
+  tChall.append(element("span", "rule-demo-label", t("rulesThrowChallenge")), ruleCards([["s", 5], ["s", 5]]));
+  const tForce = element("div", "rule-demo-chip accent");
+  tForce.append(element("span", "rule-demo-label", t("rulesThrowForced")), ruleCards([["s", 6]]));
+  tFail.append(tChall, element("span", "rule-arrow", "→"), tForce);
+  tBranches.append(tOk, tFail);
+  throwFlow.append(tLead, element("span", "rule-arrow", "→"), tBranches);
   throwSection.append(throwFlow);
 
-  // 6. Scoring
+  // 6. Scoring (3 visual card tiles + 3 visual settlement chips)
   const scoreSection = element("section", "rule-section");
   scoreSection.append(element("h3", "", t("rulesScoreTitle")));
   const scoreGrid = element("div", "rule-score-grid");
@@ -875,7 +961,17 @@ function renderRules() {
     );
     scoreGrid.append(tile);
   }
-  scoreSection.append(scoreGrid, element("p", "rule-desc rule-score-footer", t("rulesScoreFooter")));
+  const scoreExamples = element("div", "rule-score-examples");
+  for (const [titleKey, descKey, highlight] of [
+    ["rulesScoreExEarlyTitle", "rulesScoreExEarlyDesc", false],
+    ["rulesScoreExMoonTitle", "rulesScoreExMoonDesc", true],
+    ["rulesScoreExEndTitle", "rulesScoreExEndDesc", false],
+  ]) {
+    const box = element("div", `rule-score-ex${highlight ? " accent" : ""}`);
+    box.append(element("strong", "", t(titleKey)), element("span", "", t(descKey)));
+    scoreExamples.append(box);
+  }
+  scoreSection.append(scoreGrid, scoreExamples);
 
   body.replaceChildren(
     summary, dealSection, mustFollowSection, rankSection, followSection, throwSection, scoreSection,
