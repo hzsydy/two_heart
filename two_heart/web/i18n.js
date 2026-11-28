@@ -112,6 +112,7 @@ const messages = {
   heartsBroken: ["♥ 红心已破", "♥ Hearts broken"],
   heartsClosed: ["♥ 红心未破", "♥ Hearts unbroken"],
   trickWinner: ["{name} 赢墩 · +{points} 分", "{name} wins · +{points}"],
+  earlyEndNote: ["52 分已全部出完，本局提前结束。", "All 52 points are out. Deal ends early."],
   shotMoon: ["{name} 全收，其他玩家各加 52 分", "{name} shoots the moon. Everyone else adds 52."],
   throwFailed: ["{name} 甩牌失败。{challenger} 展示 {shown}，首家改出 {forced}。", "{name}'s throw failed. {challenger} showed {shown}, so the lead is {forced}."],
   noHistory: ["还没有结束的墩。", "No completed tricks yet."],

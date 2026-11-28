@@ -487,7 +487,11 @@ function renderTable() {
   const result = byId("trick-result");
   result.hidden = !last;
   let summary = last ? t("trickWinner", { name: playerName(state.players[last.winner]), points: last.points }) : "";
-  if (settled && state.shooter !== null) summary = t("shotMoon", { name: playerName(state.players[state.shooter]) });
+  if (settled && state.shooter !== null) {
+    summary = t("shotMoon", { name: playerName(state.players[state.shooter]) });
+  } else if (settled && state.earlyEnd) {
+    summary = summary ? `${summary} · ${t("earlyEndNote")}` : t("earlyEndNote");
+  }
   result.textContent = summary;
   const challenge = byId("challenge");
   challenge.hidden = !state.challenge;

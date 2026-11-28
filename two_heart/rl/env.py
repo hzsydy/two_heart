@@ -214,8 +214,10 @@ class TwoHeartEnv:
                     rewards[s] += r
                     self.cum_trick_reward[s] += r
 
-            if not self.hands[seat]:
+            if not self.hands[seat] or sum(self.scores) >= 52:
                 self.phase = 'done'
+                for s in range(n):
+                    self.hands[s] = []
                 self.shooter = next((s for s in range(n) if self.scores[s] >= 50), None)
                 for s in range(n):
                     if self.shooter is None:

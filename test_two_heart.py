@@ -173,6 +173,22 @@ class RulesTests(unittest.TestCase):
         self.assertEqual([player.total for player in room.players], [0, 200, 52])
         self.assertEqual(room.phase, 'match_end')
 
+    def test_round_finishes_early_when_all_52_points_are_scored(self):
+        room = Room('AAAAAA', [
+            Player('甲', hand=cards('s', 14, 3), score=37),
+            Player('乙', hand=cards('s', 12, 4), score=1),
+            Player('丙', hand=cards('h', 2) + cards('c', 5), score=0),
+        ], 200, phase='play', round=1, trick_number=10, turn=0)
+        room.play(0, cards('s', 14), room.revision)
+        room.play(1, cards('s', 12), room.revision)
+        room.play(2, cards('h', 2), room.revision)
+        self.assertEqual(room.phase, 'round_end')
+        self.assertTrue(room.early_end)
+        self.assertEqual(room.shooter, 0)
+        self.assertEqual([player.added for player in room.players], [0, 52, 52])
+        self.assertTrue(all(not player.hand for player in room.players))
+        self.assertTrue(room.view(0)['earlyEnd'])
+
     def test_autoplay_is_cleared_at_settlement(self):
         for limit, phase in ((9999, 'round_end'), (1, 'match_end')):
             with self.subTest(phase=phase):
@@ -359,9 +375,9 @@ class RulesTests(unittest.TestCase):
         while room.phase == 'play':
             room.play(room.turn, room.hint(room.turn), room.revision)
         previous = room.history_view()
-        self.assertEqual(len(previous['entries']), 35)
+        self.assertTrue(1 <= len(previous['entries']) <= 35)
         self.assertEqual(sum(trick['points'] for trick in previous['entries']), 52)
-        self.assertEqual(previous['entries'][0]['number'], 35)
+        self.assertEqual(previous['entries'][0]['number'], len(previous['entries']))
         room.start(0, 9999)
         self.assertEqual(room.history_view(), previous)
         room.phase = 'match_end'
@@ -481,6 +497,8 @@ class OnlineTests(unittest.TestCase):
         view = resumed
         self.assertEqual([card['id'] for card in view['plays'][0]['cards']], [CLUB_TWO])
         for _ in range(104):
+            if view['phase'] != 'play':
+                break
             seat = view['turn']
             view = self.call(path, token=clients[seat])[1]
             move = {'cards': view['hint'], 'revision': view['revision']}

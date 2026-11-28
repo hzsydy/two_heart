@@ -62,6 +62,7 @@ class Room:
     last_trick: dict | None = None
     challenge: dict | None = None
     shooter: int | None = None
+    early_end: bool = False
     history: deque[dict] = field(default_factory=lambda: deque(maxlen=MAX_HISTORY))
     history_version: int = 0
     turn_revision: int = field(init=False)
@@ -161,6 +162,7 @@ class Room:
         self.last_trick = None
         self.challenge = None
         self.shooter = None
+        self.early_end = False
         for player, hand in zip(self.players, deal_hands(len(self.players))):
             player.hand = hand
             player.passed = None
@@ -250,7 +252,9 @@ class Room:
             self.plays = []
             self.trick_number += 1
             self.turn = winner
-            if not player.hand:
+            all_scored = sum(other.score for other in self.players) >= 52
+            if not player.hand or all_scored:
+                self.early_end = bool(player.hand) and all_scored
                 self.finish_round()
         else:
             self.turn = (seat + 1) % len(self.players)
@@ -266,6 +270,7 @@ class Room:
             else:
                 player.added = 0 if seat == self.shooter else 52
             player.total += player.added
+            player.hand = []
             player.autoplay = False
         self.turn = None
         self.phase = (
@@ -335,7 +340,7 @@ class Room:
             'passOffset': self.pass_offset,
             'trickNumber': self.trick_number, 'turn': self.turn,
             'historyVersion': self.history_version,
-            'heartsBroken': self.hearts_broken, 'shooter': self.shooter,
+            'heartsBroken': self.hearts_broken, 'shooter': self.shooter, 'earlyEnd': self.early_end,
             'players': [
                 {
                     'name': other.name, 'count': len(other.hand), 'passed': other.passed is not None,
