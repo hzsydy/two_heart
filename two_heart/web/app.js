@@ -695,11 +695,11 @@ function renderRules() {
   if (!body) return;
 
   const summary = element("div", "rules-summary");
-  for (const key of ["rulesPillDeck", "rulesPillGoal", "rulesPillReverse"]) {
+  for (const key of ["rulesPillDeck", "rulesPillGoal", "rulesPillTrick"]) {
     summary.append(element("span", "rule-pill", t(key)));
   }
 
-  // 1. Deal & Pass
+  // 1. Deal, Pass & Trick flow
   const dealSection = element("section", "rule-section");
   dealSection.append(
     element("h3", "", t("rulesDealTitle")),
@@ -723,10 +723,50 @@ function renderRules() {
   dealVisual.append(passFlow, opening);
   dealSection.append(dealVisual);
 
-  // 2. Hand ranking ladder
+  // 2. Mandatory Follow Rules (dedicated newcomer-friendly section!)
+  const mustFollowSection = element("section", "rule-section");
+  mustFollowSection.append(element("h3", "", t("rulesMustFollowTitle")));
+  const obligationList = element("div", "rule-obligations");
+
+  const ob1 = element("div", "rule-obligation");
+  ob1.append(
+    element("strong", "", t("rulesFollowSuitTitle")),
+    element("p", "rule-desc", t("rulesFollowSuitDesc")),
+  );
+
+  const ob2 = element("div", "rule-obligation");
+  ob2.append(
+    element("strong", "", t("rulesFollowPairTitle")),
+    element("p", "rule-desc", t("rulesFollowPairDesc")),
+  );
+  const pairDemo = element("div", "rule-follow-demo");
+  const demoItems = [
+    { label: "rulesFollowExLead", cards: [["s", 3], ["s", 3], ["s", 4], ["s", 4]], kind: "" },
+    { label: "rulesFollowExHand", cards: [["s", 5], ["s", 6], ["s", 8], ["s", 8], ["s", 10], ["s", 10]], kind: "" },
+    { label: "rulesFollowExOk", cards: [["s", 8], ["s", 8], ["s", 10], ["s", 10]], kind: "ok" },
+    { label: "rulesFollowExNo", cards: [["s", 8], ["s", 8], ["s", 5], ["s", 6]], kind: "bad" },
+  ];
+  for (const item of demoItems) {
+    const chip = element("div", `rule-demo-chip${item.kind ? ` ${item.kind}` : ""}`);
+    chip.append(element("span", "rule-demo-label", t(item.label)), ruleCards(item.cards));
+    pairDemo.append(chip);
+  }
+  ob2.append(pairDemo);
+
+  const ob3 = element("div", "rule-obligation");
+  ob3.append(
+    element("strong", "", t("rulesBreakHeartTitle")),
+    element("p", "rule-desc", t("rulesBreakHeartDesc")),
+  );
+
+  obligationList.append(ob1, ob2, ob3);
+  mustFollowSection.append(obligationList);
+
+  // 3. Ranks & Hand strength ladder
   const rankSection = element("section", "rule-section");
   rankSection.append(
     element("h3", "", t("rulesRanksTitle")),
+    element("p", "rule-desc rule-rank-order", t("rulesRankOrder")),
     element("p", "rule-desc", t("rulesRanksLead")),
   );
   const ladderWrap = element("div", "rule-ladder-wrap");
@@ -747,12 +787,12 @@ function renderRules() {
   });
   ladderWrap.append(ladder);
   const notes = element("div", "rule-notes");
-  for (const key of ["rulesNoteTie", "rulesNoteHearts", "rulesNoteJokerHeart"]) {
+  for (const key of ["rulesNoteTie", "rulesNoteDiscard", "rulesNoteJokerHeart"]) {
     notes.append(element("span", "rule-note-chip", t(key)));
   }
   rankSection.append(ladderWrap, notes);
 
-  // 3. Follow & trick comparison examples
+  // 4. Multi-card comparison examples
   const followSection = element("section", "rule-section");
   followSection.append(
     element("h3", "", t("rulesFollowTitle")),
@@ -797,7 +837,7 @@ function renderRules() {
   }
   followSection.append(examples);
 
-  // 4. Throws
+  // 5. Throws
   const throwSection = element("section", "rule-section");
   throwSection.append(
     element("h3", "", t("rulesThrowTitle")),
@@ -817,7 +857,7 @@ function renderRules() {
   });
   throwSection.append(throwFlow);
 
-  // 5. Scoring
+  // 6. Scoring
   const scoreSection = element("section", "rule-section");
   scoreSection.append(element("h3", "", t("rulesScoreTitle")));
   const scoreGrid = element("div", "rule-score-grid");
@@ -837,7 +877,9 @@ function renderRules() {
   }
   scoreSection.append(scoreGrid, element("p", "rule-desc rule-score-footer", t("rulesScoreFooter")));
 
-  body.replaceChildren(summary, dealSection, rankSection, followSection, throwSection, scoreSection);
+  body.replaceChildren(
+    summary, dealSection, mustFollowSection, rankSection, followSection, throwSection, scoreSection,
+  );
 }
 
 function renderLanguage() {

@@ -567,6 +567,32 @@ dialog::backdrop { background: #07100dd4; }
   padding: 6px 11px; border-radius: 9px;
   border: 1px dashed #6b8876; background: #192b22; font-size: .84rem; color: #dce7dd;
 }
+.rule-obligations { display: grid; gap: 9px; margin-top: 8px; }
+.rule-obligation {
+  padding: 9px 11px; border-radius: 10px;
+  border: 1px solid #2e483b; background: #172920;
+}
+.rule-obligation > strong {
+  display: block; margin-bottom: 4px; font-size: .9rem; color: #f7e8c4;
+}
+.rule-follow-demo {
+  margin-top: 8px; display: flex; flex-wrap: wrap; gap: 7px;
+}
+.rule-demo-chip {
+  display: grid; gap: 5px; justify-items: start;
+  padding: 7px 9px; border-radius: 8px;
+  border: 1px solid #355042; background: #122019;
+}
+.rule-demo-chip.ok { border-color: #5ca878; background: #163022; }
+.rule-demo-chip.bad { border-color: #b46060; background: #2d1c1f; }
+.rule-demo-label { font-size: .76rem; font-weight: 700; color: var(--muted); }
+.rule-demo-chip.ok .rule-demo-label { color: #a7e4bc; }
+.rule-demo-chip.bad .rule-demo-label { color: #ffb9b4; }
+.rule-rank-order {
+  margin-bottom: 7px; padding: 6px 10px; border-radius: 8px;
+  background: #182b22; border: 1px solid #2e483b;
+  color: #f4e6c2; font-size: .84rem; font-weight: 600;
+}
 .rule-ladder-wrap {
   margin-top: 10px; padding: 10px 11px; border-radius: 10px;
   border: 1px solid #314b3d; background: #172920;
