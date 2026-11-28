@@ -7,10 +7,12 @@ from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from two_heart.logic.computer import pass_cards as computer_pass, play_cards as computer_play
+from two_heart.logic.computer import (
+    pass_cards as computer_pass, play_cards as computer_play, sample_suit_hands, table_cards,
+)
 from two_heart.logic.game import (
-    CLUB_TWO, DECK, RuleError, card_rank, card_suit, deal_hands, follow_hint, follow_suggestions,
-    trick_result, validate_follow, validate_lead,
+    CLUB_TWO, DECK, SUITS, RuleError, card_rank, card_suit, deal_hands, deck_for_seats,
+    follow_hint, follow_suggestions, trick_result, validate_follow, validate_lead,
 )
 from two_heart.rooms import Player, Room, Rooms
 from two_heart.server import GameServer
@@ -171,6 +173,24 @@ class RulesTests(unittest.TestCase):
         self.assertEqual([player.total for player in room.players], [0, 200, 52])
         self.assertEqual(room.phase, 'match_end')
 
+    def test_autoplay_is_cleared_at_settlement(self):
+        for limit, phase in ((9999, 'round_end'), (1, 'match_end')):
+            with self.subTest(phase=phase):
+                room = Room('AAAAAA', [
+                    Player('甲', hand=cards('c', 3), autoplay=True),
+                    Player('乙', hand=cards('c', 4), autoplay=True),
+                    Player('电脑 1', hand=cards('h', 2), computer_number=1),
+                ], limit, phase='play', round=1, trick_number=2, turn=0)
+                for _ in room.players:
+                    room.advance_computer()
+
+                view = room.view(0)
+                self.assertEqual(view['phase'], phase)
+                self.assertEqual([player['autoplay'] for player in view['players']], [False] * 3)
+                room.start(0, 9999)
+                room.advance_computer()
+                self.assertEqual([player['passed'] for player in room.view(0)['players']], [False, False, True])
+
     def test_rotation_and_full_deals_for_every_table_size(self):
         for seats in range(3, 8):
             room = Room('AAAAAA', [Player(str(seat)) for seat in range(seats)], 9999, capacity=seats)
@@ -203,12 +223,68 @@ class RulesTests(unittest.TestCase):
                     self.assertTrue(all(not player.hand for player in room.players))
                     self.assertEqual(sum(player.score for player in room.players), 52)
 
+    def test_computer_passes_two_low_clubs_to_create_a_void(self):
+        clubs = cards('c', 3, 4)
+        spades = cards('s', 4, 8, 12, 13, 14)
+        hand = clubs + spades + cards('h', 3, 5, 7, 11, 16) + cards('d', 3, 5, 7, 12, 14)
+        self.assertCountEqual(computer_pass(hand), clubs + [spades[2]])
+
+    def test_computer_shortens_a_suit_and_keeps_its_lowest_card(self):
+        low_club, *high_clubs = cards('c', 3, 5, 8, 13)
+        hand = [low_club, *high_clubs] + cards('s', 4, 8, 9, 11, 13, 14)
+        hand += cards('h', 3, 5, 7, 11, 16) + cards('d', 3, 5, 7, 9, 12, 14)
+        self.assertCountEqual(computer_pass(hand), high_clubs)
+
+    def test_computer_places_unplayed_passed_cards_with_the_recipient(self):
+        played = cards('c', 7)[0]
+        low_diamond, high_diamond = cards('d', 3, 13)
+        heart = cards('h', 5)
+        trick = [
+            {'seat': 0, 'cards': cards('c', 5)},
+            {'seat': 1, 'cards': cards('c', 6)},
+            {'seat': 2, 'cards': [played]},
+        ]
+        _, _, passed = table_cards([], [trick], 3, (2, [played, high_diamond, *heart]))
+        self.assertEqual(passed, (2, [high_diamond, *heart]))
+        self.assertEqual(sample_suit_hands(
+            [low_diamond, high_diamond], {1: 1, 2: 2}, passed=passed,
+        ), [[[low_diamond], [high_diamond]]])
+
     def test_computer_discards_a_queen_under_the_king(self):
         queen, ace = cards('s', 12, 14)
         self.assertEqual(computer_play(
             [ace, queen, *cards('h', 2)], [{'seat': 0, 'cards': cards('s', 13)}],
             first=False, hearts_broken=False, last=True,
         ), [queen])
+
+    def test_computer_leads_low_heart_instead_of_a_big_joker(self):
+        low_heart, joker = cards('h', 2, 16)
+        self.assertEqual(computer_play(
+            [low_heart, joker], [], first=False, hearts_broken=True, last=False,
+        ), [low_heart])
+
+    def test_computer_leads_low_single_instead_of_a_high_pair(self):
+        diamond = cards('d', 3)
+        self.assertEqual(computer_play(
+            cards('c', 14, 14) + diamond, [], first=False, hearts_broken=True, last=False,
+        ), diamond)
+
+    def test_computer_follows_low_to_leave_room_for_a_later_heart(self):
+        low_heart, joker = cards('h', 5, 16)
+        lead = cards('h', 2)
+        still_unseen = cards('h', 11, 13, 14)
+        played_hearts = [
+            card for card in range(len(DECK))
+            if card_suit(card) == 'h' and card not in [low_heart, joker, *lead, *still_unseen]
+        ]
+        tricks = [
+            [{'seat': seat, 'cards': [card]} for seat, card in enumerate(played_hearts[i:i + 3])]
+            for i in range(0, len(played_hearts), 3)
+        ]
+        self.assertEqual(computer_play(
+            [low_heart, joker], [{'seat': 0, 'cards': lead}],
+            first=False, hearts_broken=True, last=False, tricks=tricks,
+        ), [low_heart])
 
     def test_computer_leads_another_suit_after_both_opponents_discard(self):
         ace, low_club = cards('c', 14, 3)
@@ -293,6 +369,41 @@ class RulesTests(unittest.TestCase):
         self.assertEqual(room.history_view()['entries'], [])
         self.assertGreater(room.history_version, previous['version'])
         self.assertEqual((room.round, room.pass_offset), (1, 1))
+
+    def test_remaining_cards_list_all_unplayed_cards_by_suit(self):
+        room = Room('AAAAAA', [Player(str(seat)) for seat in range(4)], 9999, capacity=4)
+        self.assertEqual(room.view(0)['remaining'], {suit: [] for suit in SUITS})
+
+        room.start(0, 9999)
+        expected_deck = {
+            suit: sorted(card_rank(card) for card in deck_for_seats(4) if card_suit(card) == suit)
+            for suit in SUITS
+        }
+        for seat in range(4):
+            self.assertEqual(room.view(seat)['remaining'], expected_deck)
+
+        for seat, player in enumerate(room.players):
+            room.submit_pass(seat, player.hand[:3])
+        played_ranks = {suit: [] for suit in SUITS}
+        played_ranks['c'].append(2)
+
+        for _ in range(8):
+            seat = room.turn
+            move = room.hint(seat)
+            for card in move:
+                played_ranks[card_suit(card)].append(card_rank(card))
+            room.play(seat, move, room.revision)
+            for viewer in range(4):
+                view = room.view(viewer)
+                combined = {
+                    suit: sorted(view['remaining'][suit] + played_ranks[suit])
+                    for suit in SUITS
+                }
+                self.assertEqual(combined, expected_deck)
+
+        while room.phase == 'play':
+            room.play(room.turn, room.hint(room.turn), room.revision)
+        self.assertEqual(room.view(0)['remaining'], {suit: [] for suit in SUITS})
 
 
 class OnlineTests(unittest.TestCase):

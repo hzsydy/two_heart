@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from .logic.computer import pass_cards as computer_pass, play_cards as computer_play
 from .logic.game import (
-    CLUB_TWO, DECK, GameError, RuleError, card_rank, card_suit, card_view, components, deal_hands,
+    CLUB_TWO, DECK, SUITS, GameError, RuleError, card_rank, card_suit, card_view, components, deal_hands,
     follow_hint, smaller_component, sorted_hand, trick_result, validate_follow, validate_lead,
 )
 
@@ -266,6 +266,7 @@ class Room:
             else:
                 player.added = 0 if seat == self.shooter else 52
             player.total += player.added
+            player.autoplay = False
         self.turn = None
         self.phase = (
             'match_end' if any(player.total >= self.limit for player in self.players) else 'round_end'
@@ -275,15 +276,29 @@ class Room:
         if self.phase == 'pass':
             for seat, player in enumerate(self.players):
                 if player.automated and player.passed is None:
-                    self.submit_pass(seat, computer_pass(player.hand))
+                    self.submit_pass(
+                        seat,
+                        computer_pass(
+                            player.hand,
+                            seat_count=len(self.players),
+                            pass_offset=self.pass_offset,
+                        ),
+                    )
         elif self.phase == 'play' and self.players[self.turn].automated:
             seat = self.turn
+            player = self.players[seat]
+            recipient = (seat + self.pass_offset) % len(self.players)
+            source = self.players[self.receive_from(seat)] if self.round else None
             cards = computer_play(
-                self.players[seat].hand, self.plays,
+                player.hand, self.plays,
                 first=self.trick_number == 1, hearts_broken=self.hearts_broken,
                 last=len(self.plays) + 1 == len(self.players),
                 seat_count=len(self.players),
                 tricks=(trick['plays'] for trick in self.history if trick['round'] == self.round),
+                seat=seat, passed=(recipient, player.passed) if player.passed else None,
+                round_scores=[other.score for other in self.players],
+                pass_offset=self.pass_offset,
+                received=source.passed if source and source.passed else None,
             )
             self.play(seat, cards, self.revision)
 
@@ -296,6 +311,15 @@ class Room:
         if not self.hearts_broken:
             return [next((card for card in hand if card_suit(card) != 'h'), hand[0])]
         return hand[:1]
+
+    def remaining_cards(self) -> dict[str, list[int]]:
+        remaining = {suit: [] for suit in SUITS}
+        for player in self.players:
+            for card in player.hand:
+                remaining[card_suit(card)].append(card_rank(card))
+        for ranks in remaining.values():
+            ranks.sort()
+        return remaining
 
     def view(self, seat: int) -> dict:
         def cards_view(cards: list[int]) -> list[dict]:
@@ -322,6 +346,7 @@ class Room:
                 for other in self.players
             ],
             'hand': cards_view(player.hand), 'hint': self.hint(seat), 'passed': player.passed,
+            'remaining': self.remaining_cards(),
             'receiveFrom': self.receive_from(seat) if player.passed is not None else None,
             'received': cards_view(self.players[self.receive_from(seat)].passed)
             if player.passed is not None and self.phase == 'play' and self.trick_number == 1 else [],

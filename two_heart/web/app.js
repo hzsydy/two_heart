@@ -4,6 +4,7 @@ const byId = (id) => document.getElementById(id);
 const roomPattern = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/;
 const apiBase = new URL("./api/rooms", location.href);
 const ranks = { 11: "J", 12: "Q", 13: "K", 14: "A" };
+const suitOrder = ["s", "h", "c", "d"];
 const suits = { s: "♠", h: "♥", c: "♣", d: "♦" };
 const suitKeys = { s: "spades", h: "hearts", c: "clubs", d: "diamonds" };
 const seatPositions = {
@@ -21,6 +22,7 @@ let busy = false;
 let entryBusy = false;
 let settingsKey = "";
 let handKey = "";
+let trackerKey = "";
 let selected = new Set();
 let manualTurn;
 let historyVersion = null;
@@ -186,12 +188,14 @@ function openRoom(code, token, initial) {
   state = undefined;
   settingsKey = "";
   handKey = "";
+  trackerKey = "";
   selected = new Set();
   manualTurn = undefined;
   historyVersion = null;
   historyFlight = undefined;
   historyEntries = undefined;
   byId("history-content").replaceChildren();
+  byId("tracker-suits").replaceChildren();
   inviteCopied = false;
   connectionStatus(true);
   byId("invite-fallback").hidden = true;
@@ -324,6 +328,63 @@ function renderScore() {
     return row;
   });
   byId("scores").replaceChildren(...rows);
+}
+
+function renderTracker() {
+  const panel = byId("card-tracker");
+  const visible = ["pass", "play"].includes(state.phase) && Boolean(state.remaining);
+  panel.hidden = !visible;
+  if (!visible) return;
+  const ledSuit = state.phase === "play" ? state.plays[0]?.cards[0]?.suit || "" : "";
+  const key = `${locale}:${ledSuit}:${suitOrder.map((suit) => (state.remaining[suit] || []).join(",")).join("|")}`;
+  if (key === trackerKey) return;
+  const container = byId("tracker-suits");
+  let total = 0;
+  for (const suit of suitOrder) {
+    const remainingRanks = state.remaining[suit] || [];
+    const count = remainingRanks.length;
+    total += count;
+    let item = container.querySelector(`details[data-suit="${suit}"]`);
+    if (!item) {
+      item = element("details", "tracker-suit");
+      item.dataset.suit = suit;
+      const head = element("summary", "tracker-suit-head");
+      const name = element("span", "tracker-suit-name");
+      name.classList.toggle("tracker-red", suit === "h" || suit === "d");
+      head.append(name, element("span", "tracker-suit-count"));
+      item.append(head, element("div", "tracker-cards"));
+      container.append(item);
+    }
+    item.classList.toggle("empty", !count);
+    item.classList.toggle("led", suit === ledSuit);
+    const name = item.querySelector(".tracker-suit-name");
+    name.replaceChildren(
+      element("span", "tracker-suit-symbol", suits[suit]),
+      document.createTextNode(` ${t(suitKeys[suit])}`),
+    );
+    item.querySelector(".tracker-suit-count").textContent = t("cardCount", { count });
+    const cards = item.querySelector(".tracker-cards");
+    if (!count) {
+      cards.replaceChildren(element("span", "tracker-empty", t("suitExhausted")));
+    } else {
+      const chips = remainingRanks.map((rank) => {
+        const card = { suit, rank };
+        if (rank > 14) {
+          const chip = inlineCard(card);
+          chip.classList.add("tracker-joker");
+          return chip;
+        }
+        const chip = element("span", "tracker-card", rankText(card));
+        chip.classList.toggle("tracker-red", redCard(card));
+        chip.classList.toggle("tracker-queen", suit === "s" && rank === 12);
+        chip.title = cardLabel(card);
+        return chip;
+      });
+      cards.replaceChildren(...chips);
+    }
+  }
+  byId("tracker-total").textContent = t("cardCount", { count: total });
+  trackerKey = key;
 }
 
 function renderSettings() {
@@ -572,6 +633,7 @@ function renderRoom() {
   byId("room-kicker").textContent = t(state.round ? "dealNumber" : "onlineTable", { number: state.round });
   renderRoomActions();
   renderScore();
+  renderTracker();
   renderSettings();
   renderTable();
   renderHand();

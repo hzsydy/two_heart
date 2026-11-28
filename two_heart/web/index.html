@@ -107,6 +107,13 @@
               <tbody id="scores"></tbody>
             </table>
           </section>
+          <details id="card-tracker" class="tracker-panel" open hidden>
+            <summary><span data-i18n="cardTracker">记牌器</span> <span id="tracker-total"></span></summary>
+            <div class="tracker-body">
+              <p class="tracker-note" data-i18n="trackerNote">场上未出牌（含手牌），点花色展开</p>
+              <div id="tracker-suits" class="tracker-suits" aria-label="各花色剩余张数" data-i18n-label="remainingBySuit"></div>
+            </div>
+          </details>
           <form id="start-form" class="settings" hidden novalidate>
             <div id="capacity-field">
               <label for="seat-capacity" data-i18n="capacity">牌桌人数</label>

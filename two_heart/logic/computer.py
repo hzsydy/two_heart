@@ -1,21 +1,65 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from itertools import chain, combinations_with_replacement, repeat
+from random import Random
 
+from .features import DECK_SIZE_BY_SEATS, HAND_SIZE_BY_SEATS
 from .game import (
     CLUB_TWO, DECK, SUITS, card_rank, card_suit, components, deck_for_seats, follow_hint,
     rank_groups, strength,
 )
+from .rl_policy import get_rl_policy
 
 
-def pass_cards(hand: list[int]) -> list[int]:
-    return sorted(hand, key=lambda card: (DECK[card].score == 13, card_rank(card)), reverse=True)[:3]
+SUIT_SAMPLES = 16
+KnownPass = tuple[int, list[int]]
 
 
-def lead_cards(
-    hand: list[int], hearts_broken: bool, *, seat_count: int = 3,
-    tricks: Iterable[list[dict]] = (),
+def heuristic_pass_cards(hand: list[int]) -> list[int]:
+    def danger(card: int) -> int:
+        value = DECK[card]
+        penalty = 9 if value.score == 13 else value.score
+        return value.rank - 8 + penalty + (3 if value.is_joker else 0)
+
+    by_suit = {
+        suit: sorted((card for card in hand if card_suit(card) == suit), key=danger, reverse=True)
+        for suit in SUITS
+    }
+    best_score = -float('inf')
+    best_cards = []
+    for suits in combinations_with_replacement(SUITS, min(3, len(hand))):
+        counts = {suit: suits.count(suit) for suit in SUITS}
+        remaining = [len(by_suit[suit]) - counts[suit] for suit in SUITS]
+        if min(remaining) < 0:
+            continue
+        outgoing = [card for suit in SUITS for card in by_suit[suit][:counts[suit]]]
+        # Cutting a suit from one card to zero is more useful than thinning a long suit.
+        short_suits = 3 * sum(max(0, 4 - count) ** 2 for count in remaining)
+        score = short_suits + sum(map(danger, outgoing))
+        if score > best_score:
+            best_score = score
+            best_cards = outgoing
+    return best_cards
+
+
+def pass_cards(
+    hand: list[int],
+    *,
+    seat_count: int = 3,
+    pass_offset: int = 1,
+    use_rl: bool = True,
 ) -> list[int]:
+    if use_rl and seat_count in HAND_SIZE_BY_SEATS and len(hand) == HAND_SIZE_BY_SEATS[seat_count]:
+        policy = get_rl_policy()
+        if policy is not None:
+            return policy.select_pass(hand, seat_count=seat_count, pass_offset=pass_offset)
+    return heuristic_pass_cards(hand)
+
+
+def table_cards(
+    hand: list[int], tricks: Iterable[list[dict]], seat_count: int, passed: KnownPass | None,
+) -> tuple[dict[str, list[int]], dict[str, set[int]], KnownPass | None]:
     seen = set(hand)
     void_seats = {suit: set() for suit in SUITS}
     for trick in tricks:
@@ -30,59 +74,119 @@ def lead_cards(
     for card in deck_for_seats(seat_count):
         if card not in seen:
             unseen[card_suit(card)].append(card)
-    unseen_points = {
-        suit: sorted((DECK[card].score for card in cards if DECK[card].score), reverse=True)
-        for suit, cards in unseen.items()
-    }
-    points_outside_hand = any(unseen_points.values())
-    opponents = seat_count - 1
+    if passed is not None:
+        recipient, outgoing = passed
+        passed = (recipient, [card for card in outgoing if card not in seen])
+    return unseen, void_seats, passed
+
+
+def sample_suit_hands(
+    cards: list[int], slots: dict[int, int], *, already_played: int = 0,
+    passed: KnownPass | None = None,
+) -> list[list[list[int]]]:
+    recipient, outgoing = passed if passed is not None else (-1, [])
+    if recipient not in slots:
+        outgoing = []
+    fixed = [card for card in cards if card in outgoing]
+    cards = sorted((card for card in cards if card not in fixed), key=card_rank)
+    if outgoing:
+        slots = {**slots, recipient: max(0, slots[recipient] - len(outgoing))}
+    eligible = [seat for seat, size in slots.items() if size]
+
+    def deal(destinations: Iterable[int]) -> list[list[int]]:
+        hands = {seat: [] for seat in slots}
+        for card, seat in zip(cards, destinations):
+            hands[seat].append(card)
+        if fixed:
+            hands[recipient] = sorted(hands[recipient] + fixed, key=card_rank)
+        return list(hands.values())[already_played:]
+
+    if not cards or len(eligible) <= 1:
+        return [deal(repeat(eligible[0]) if eligible else ())]
+
+    # Calls with partial history can have more unseen cards than available slots.
+    if len(cards) > sum(slots.values()):
+        size = (len(cards) + len(eligible) - 1) // len(eligible)
+        slots = {seat: max(count, size) if count else 0 for seat, count in slots.items()}
+    destinations = [seat for seat, size in slots.items() for _ in range(size)]
+    random = Random(0)
+    return [deal(random.sample(destinations, len(cards))) for _ in range(SUIT_SAMPLES)]
+
+
+def discard_points(unseen: dict[str, list[int]], suit: str) -> list[int]:
+    return sorted((
+        DECK[card].score for other in SUITS if other != suit
+        for card in unseen[other] if DECK[card].score
+    ), reverse=True)
+
+
+def taking_risk(
+    cards: list[int], lead: list[int], deals: list[list[list[int]]], off_suit_points: list[int],
+    *, table_points: int = 0,
+) -> tuple[float, float]:
+    suit = card_suit(lead[0])
+    count = len(lead)
+    value = strength(cards, suit)
+    own_points = sum(DECK[card].score for card in cards)
+    takes = total_cost = 0
+    for hands in deals:
+        points = table_points + own_points
+        discard_slots = 0
+        for suited in hands:
+            if len(suited) < count:
+                discard_slots += count - len(suited)
+            if count == 1 and suited:
+                # Opponents can duck under this card, or shed a point card when it fits.
+                if (1, 2, card_rank(suited[0])) >= value:
+                    break
+                points += max(DECK[card].score for card in suited if (1, 2, card_rank(card)) < value)
+            else:
+                reply = suited if len(suited) <= count else follow_hint(suited, lead)
+                if strength(reply, suit) >= value:
+                    break
+                points += sum(DECK[card].score for card in reply)
+        else:
+            takes += 1
+            # Keeping the lead has a cost even in a trick with no points.
+            total_cost += 1 + points + sum(off_suit_points[:discard_slots])
+    return total_cost / len(deals), takes / len(deals)
+
+
+def lead_cards(
+    hand: list[int], hearts_broken: bool, *, seat_count: int = 3,
+    tricks: Iterable[list[dict]] = (), seat: int = 0, passed: KnownPass | None = None,
+) -> list[int]:
+    unseen, void_seats, passed = table_cards(hand, tricks, seat_count, passed)
+    opponents = [other for other in range(seat_count) if other != seat]
     by_suit = {suit: [card for card in hand if card_suit(card) == suit] for suit in SUITS}
     if not hearts_broken and any(by_suit[suit] for suit in SUITS if suit != 'h'):
         del by_suit['h']
 
-    candidates = []
-    for suited in by_suit.values():
-        candidates.extend(group[:1] for group in rank_groups(suited).values())
+    ranked = []
+    for suit, suited in by_suit.items():
+        if not suited:
+            continue
+        slots = {other: 0 if other in void_seats[suit] else len(hand) for other in opponents}
+        deals = sample_suit_hands(unseen[suit], slots, passed=passed)
+        off_suit = discard_points(unseen, suit)
+        candidates = [group[:1] for group in rank_groups(suited).values()]
         candidates.extend(list(part.cards) for part in components(suited) if part.kind != 'single')
-
-    def preference(cards: list[int]) -> tuple:
-        suit = card_suit(cards[0])
-        count = len(cards)
-        remaining = unseen[suit]
-        followers = opponents - len(void_seats[suit])
-        value = strength(cards, suit)
-        if followers == 1 and len(remaining) <= count:
-            can_be_beaten = strength(remaining, suit) >= value
-        elif count == 1:
-            can_be_beaten = followers > 0 and any(card_rank(card) >= value[-1] for card in remaining)
-        else:
-            can_be_beaten = followers > 0 and bool(remaining)
-
-        # A joker discard can win, but the other player can usually choose to duck.
-        follow_slots = min(len(remaining), followers * count)
-        discard_slots = opponents * count - follow_slots
-        off_suit_points = sorted((
-            points for other in SUITS if other != suit for points in unseen_points[other]
-        ), reverse=True)
-        dump_points = sum(off_suit_points[:discard_slots])
-        points = sum(DECK[card].score for card in cards)
-        stuck_with_lead = not can_be_beaten and (points > 0 or points_outside_hand)
-        risk = points
-        if stuck_with_lead:
-            risk += sum(unseen_points[suit][:follow_slots]) + dump_points
-        return (stuck_with_lead, risk, dump_points, value, len(by_suit[suit]))
-
-    return min(candidates, key=preference)
+        for cards in candidates:
+            risk = taking_risk(cards, cards, deals, off_suit)
+            points = sum(DECK[card].score for card in cards)
+            ranked.append((risk, -points, -len(cards), strength(cards, suit), cards))
+    return min(ranked)[-1]
 
 
-def play_cards(
+def heuristic_play_cards(
     hand: list[int], plays: list[dict], *, first: bool, hearts_broken: bool, last: bool,
-    seat_count: int = 3, tricks: Iterable[list[dict]] = (),
+    seat_count: int = 3, tricks: Iterable[list[dict]] = (), seat: int = 0,
+    passed: KnownPass | None = None,
 ) -> list[int]:
     if not plays:
         if first:
             return [CLUB_TWO]
-        return lead_cards(hand, hearts_broken, seat_count=seat_count, tricks=tricks)
+        return lead_cards(hand, hearts_broken, seat_count=seat_count, tricks=tricks, seat=seat, passed=passed)
 
     lead = plays[0]['cards']
     suit = card_suit(lead[0])
@@ -100,12 +204,64 @@ def play_cards(
         candidates = [follow_hint(sorted(hand, key=priority), lead) for priority in priorities]
 
     winning = max(strength(play['cards'], suit) for play in plays)
+    losing = [cards for cards in candidates if strength(cards, suit) < winning]
+    if losing:
+        return min(losing, key=lambda cards: (
+            -sum(DECK[card].score for card in cards), -sum(map(card_rank, cards)), strength(cards, suit),
+        ))
+    if len(candidates) == 1:
+        return candidates[0]
 
-    def preference(cards: list[int]) -> tuple:
-        value = strength(cards, suit)
-        points = sum(DECK[card].score for card in cards)
-        if value < winning:
-            return (0, -points, -sum(map(card_rank, cards)), value)
-        return (1, points, tuple(-part for part in value) if last else value)
+    if last:
+        return min(candidates, key=lambda cards: (
+            sum(DECK[card].score for card in cards), tuple(-part for part in strength(cards, suit)),
+        ))
 
-    return min(candidates, key=preference)
+    unseen, void_seats, passed = table_cards(hand, chain(tricks, (plays,)), seat_count, passed)
+    played_seats = [play['seat'] for play in plays]
+    seat = (played_seats[-1] + 1) % seat_count
+    next_seats = [(seat + step) % seat_count for step in range(1, seat_count - len(plays))]
+    slots = {other: len(hand) - len(lead) for other in played_seats}
+    slots.update((other, len(hand)) for other in next_seats)
+    for other in void_seats[suit]:
+        if other in slots:
+            slots[other] = 0
+    deals = sample_suit_hands(unseen[suit], slots, already_played=len(plays), passed=passed)
+    off_suit = discard_points(unseen, suit)
+    table_points = sum(DECK[card].score for play in plays for card in play['cards'])
+
+    return min(candidates, key=lambda cards: taking_risk(cards, lead, deals, off_suit, table_points=table_points))
+
+
+def play_cards(
+    hand: list[int], plays: list[dict], *, first: bool, hearts_broken: bool, last: bool,
+    seat_count: int = 3, tricks: Iterable[list[dict]] = (), seat: int = 0,
+    passed: KnownPass | None = None,
+    round_scores: list[int] | None = None,
+    pass_offset: int = 1,
+    received: list[int] | None = None,
+    use_rl: bool = True,
+) -> list[int]:
+    tricks_list = list(tricks)
+    if use_rl and seat_count in DECK_SIZE_BY_SEATS:
+        played_count = sum(len(play['cards']) for trick in tricks_list for play in trick)
+        if played_count + seat_count * len(hand) == DECK_SIZE_BY_SEATS[seat_count]:
+            policy = get_rl_policy()
+            if policy is not None:
+                return policy.select_play(
+                    hand=hand,
+                    plays=plays,
+                    first=first,
+                    hearts_broken=hearts_broken,
+                    seat=seat,
+                    seat_count=seat_count,
+                    tricks=tricks_list,
+                    round_scores=round_scores,
+                    pass_offset=pass_offset,
+                    passed_cards=passed[1] if passed is not None else None,
+                    received_cards=received,
+                )
+    return heuristic_play_cards(
+        hand, plays, first=first, hearts_broken=hearts_broken, last=last,
+        seat_count=seat_count, tricks=tricks_list, seat=seat, passed=passed,
+    )
