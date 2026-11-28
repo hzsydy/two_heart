@@ -159,9 +159,10 @@ class GameHandler(BaseHTTPRequestHandler):
                     meta = policy.meta or {}
                     ai_info = {
                         'mode': 'rl',
-                        'version': 'RL v2',
+                        'version': 'RL v2.1',
                         'iter': meta.get('iter'),
                         'games': meta.get('total_games'),
+                        'elo': meta.get('elo'),
                         'seats': meta.get('seats', [3, 4, 5, 6, 7]),
                     }
                 else:

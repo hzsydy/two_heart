@@ -13,7 +13,7 @@ const messages = {
   introDescription: ["红心计分，黑桃 Q 值 13 分。每一墩都要想办法避开分牌。", "Hearts score 1 point each. The queen of spades scores 13. Keep your score low."],
   entry: ["入座", "Take a seat"],
   entryDescription: ["和朋友联机，也可以加入电脑玩家。", "Play with friends or add bots."],
-  aiVersionRL: ["电脑 AI：{version}（3–7 人统一强化学习 · Iter {iter} / {games} 局训练）", "Bot AI: {version} (3–7P unified RL · Iter {iter} / {games} games)"],
+  aiVersionRL: ["电脑 AI：{version}（3–7 人统一强化学习 · {elo}Iter {iter} / {games} 局自博弈）", "Bot AI: {version} (3–7P unified RL · {elo}Iter {iter} / {games} self-play games)"],
   aiVersionHeuristic: ["电脑 AI：{version}（经典启发式）", "Bot AI: {version} (Classic heuristic)"],
   joinTitle: ["加入房间", "Join room"],
   invited: ["房间 {code} · 输入昵称后入座。", "Room {code} · Enter a nickname to join."],

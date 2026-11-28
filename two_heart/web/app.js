@@ -83,8 +83,10 @@ function renderEntry() {
     versionNode.hidden = true;
   } else if (aiInfo.mode === "rl") {
     const games = aiInfo.games ? Number(aiInfo.games).toLocaleString(locale === "zh" ? "zh-CN" : "en-US") : "—";
+    const elo = aiInfo.elo ? `Elo ${Math.round(Number(aiInfo.elo))} · ` : "";
     versionNode.textContent = t("aiVersionRL", {
       version: aiInfo.version || "RL",
+      elo,
       iter: aiInfo.iter ?? "—",
       games,
     });

@@ -15,7 +15,7 @@ from torch.distributions import Categorical
 
 from ..logic.features import PLAY_ACT_DIM
 from ..logic.rl_policy import DEFAULT_WEIGHTS_PATH
-from .eval import evaluate_all_seats
+from .elo import AgentSpec, run_elo_tournament
 from .model import TwoHeartAgent
 from .worker import rollout_worker_task
 
@@ -62,12 +62,14 @@ def _merge_worker_chunks(chunks: list[dict]) -> dict:
     pass_act = np.concatenate([c['pass_act'] for c in chunks], axis=0)
     pass_lp = np.concatenate([c['pass_lp'] for c in chunks], axis=0)
     pass_rew = np.concatenate([c['pass_rew'] for c in chunks], axis=0)
+    pass_seats = np.concatenate([c['pass_seats'] for c in chunks], axis=0)
 
     play_obs = np.concatenate([c['play_obs'] for c in chunks], axis=0)
     play_crit = np.concatenate([c['play_crit'] for c in chunks], axis=0)
     play_act = np.concatenate([c['play_act'] for c in chunks], axis=0)
     play_lp = np.concatenate([c['play_lp'] for c in chunks], axis=0)
     play_rew = np.concatenate([c['play_rew'] for c in chunks], axis=0)
+    play_seats = np.concatenate([c['play_seats'] for c in chunks], axis=0)
 
     n_play_total = len(play_obs)
     max_k = max(c['play_af'].shape[1] for c in chunks)
@@ -105,6 +107,7 @@ def _merge_worker_chunks(chunks: list[dict]) -> dict:
         'pass_act': pass_act,
         'pass_lp': pass_lp,
         'pass_rew': pass_rew,
+        'pass_seats': pass_seats,
         'play_obs': play_obs,
         'play_crit': play_crit,
         'play_af': play_af,
@@ -112,6 +115,7 @@ def _merge_worker_chunks(chunks: list[dict]) -> dict:
         'play_act': play_act,
         'play_lp': play_lp,
         'play_rew': play_rew,
+        'play_seats': play_seats,
         'trajs': trajs,
         'games': sum(c['games'] for c in chunks),
         'shoots': sum(c['shoots'] for c in chunks),
@@ -184,6 +188,16 @@ def compute_critic_and_gae(
     return pass_adv, pass_ret, play_adv, play_ret
 
 
+def _normalize_adv_by_seat(advs: np.ndarray, seats: np.ndarray) -> np.ndarray:
+    """Normalize advantages independently per table size so 3P-7P get balanced gradient magnitude."""
+    out = np.empty_like(advs, dtype=np.float32)
+    for sc in np.unique(seats):
+        m = seats == sc
+        a = advs[m]
+        out[m] = (a - a.mean()) / (a.std() + 1e-8)
+    return out
+
+
 def ppo_update_pass(
     agent: TwoHeartAgent,
     optimizer: torch.optim.Optimizer,
@@ -209,10 +223,8 @@ def ppo_update_pass(
     mask = torch.from_numpy(batch['pass_mask']).to(device)
     actions = torch.from_numpy(batch['pass_act']).to(device)
     old_lp = torch.from_numpy(batch['pass_lp']).to(device)
-    advs = torch.from_numpy(advs_np).to(device)
+    advs = torch.from_numpy(_normalize_adv_by_seat(advs_np, batch['pass_seats'])).to(device)
     rets = torch.from_numpy(rets_np).to(device)
-
-    advs = (advs - advs.mean()) / (advs.std() + 1e-8)
 
     pg_sum = vf_sum = ent_sum = kl_sum = 0.0
     steps = 0
@@ -290,10 +302,8 @@ def ppo_update_play(
     multi_mask = (act_mask.sum(dim=1) > 1).float()
     actions = torch.from_numpy(batch['play_act']).to(device)
     old_lp = torch.from_numpy(batch['play_lp']).to(device)
-    advs = torch.from_numpy(advs_np).to(device)
+    advs = torch.from_numpy(_normalize_adv_by_seat(advs_np, batch['play_seats'])).to(device)
     rets = torch.from_numpy(rets_np).to(device)
-
-    advs = (advs - advs.mean()) / (advs.std() + 1e-8)
 
     pg_sum = vf_sum = ent_sum = kl_sum = 0.0
     steps = 0
@@ -389,7 +399,8 @@ def train(args: argparse.Namespace) -> None:
     pool = NumpyOpponentPool(max_size=16)
     start_iter = 1
     total_games = 0
-    best_mean_ratio = float('inf')
+    best_elo = -float('inf')
+    best_actor_w: dict[str, np.ndarray] | None = None
 
     if args.resume and Path(args.resume).is_file():
         ckpt = torch.load(args.resume, map_location=device, weights_only=False)
@@ -398,12 +409,13 @@ def train(args: argparse.Namespace) -> None:
         play_opt.load_state_dict(ckpt['play_opt'])
         start_iter = int(ckpt.get('iter', 0)) + 1
         total_games = int(ckpt.get('total_games', 0))
-        best_mean_ratio = float(ckpt.get('best_mean_ratio', float('inf')))
+        best_elo = -float('inf') if args.reset_best else float(ckpt.get('best_elo', -float('inf')))
         if 'pool' in ckpt:
             pool.load_state_dict(ckpt['pool'])
+        best_actor_w = agent.actor_numpy_weights()
         print(
             f'Resumed from {args.resume} at iter {start_iter} '
-            f'(games={total_games}, pool={len(pool.snapshots)}, best_ratio={best_mean_ratio:.4f})',
+            f'(games={total_games}, pool={len(pool.snapshots)}, best_elo={best_elo:.1f})',
             flush=True,
         )
 
@@ -469,6 +481,14 @@ def train(args: argparse.Namespace) -> None:
             if it % args.pool_interval == 0:
                 pool.add(agent.actor_numpy_weights())
 
+            if args.snapshot_dir and args.snapshot_interval > 0 and it % args.snapshot_interval == 0:
+                snap_dir = Path(args.snapshot_dir)
+                snap_dir.mkdir(parents=True, exist_ok=True)
+                agent.export_lightweight(
+                    snap_dir / f'rl_iter{it:04d}.thw',
+                    meta={'iter': it, 'total_games': total_games, 'seats': list(eval_seats)},
+                )
+
             dt = time.monotonic() - it_start
             if it == start_iter or it % args.log_interval == 0:
                 gps = batch['games'] / max(1e-3, dt)
@@ -485,30 +505,46 @@ def train(args: argparse.Namespace) -> None:
 
             if it % args.eval_interval == 0 or it == start_iter + args.iters - 1:
                 eval_w = agent.actor_numpy_weights()
-                ev_map = evaluate_all_seats(
-                    eval_w,
+                # Evaluate in a true RL-League Elo tournament (current vs champion + diverse pool snapshots;
+                # heuristic is included ONLY as the 1000-Elo ruler, never as the sole target).
+                league: list[AgentSpec] = [
+                    AgentSpec(name='heuristic', kind='heuristic'),
+                    AgentSpec(name='candidate', kind='rl', weights=eval_w),
+                ]
+                if best_actor_w is not None:
+                    league.append(AgentSpec(name='champion', kind='rl', weights=best_actor_w))
+                if pool.snapshots:
+                    n_p = len(pool.snapshots)
+                    pick_idxs = sorted({0, n_p // 2, n_p - 1})
+                    for idx_p in pick_idxs:
+                        league.append(AgentSpec(name=f'pool_{idx_p}', kind='rl', weights=pool.snapshots[idx_p]))
+
+                eval_deals = {3: 30, 4: 24, 5: 20, 6: 18, 7: 16}
+                report = run_elo_tournament(
+                    league,
                     seat_counts=eval_seats,
+                    deals_per_seat={sc: eval_deals.get(sc, 18) for sc in eval_seats},
                     seed=2026,
-                    rl_seats_count=1,
+                    workers=num_workers,
                     executor=executor,
-                    num_workers=num_workers,
                 )
-                mean_ratio = float(np.mean([ev.score_ratio for ev in ev_map.values()]))
+                rows_by_name = {row['name']: row for row in report['leaderboard']}
+                cand_row = rows_by_name['candidate']
+                champ_elo = rows_by_name['champion']['elo'] if 'champion' in rows_by_name else None
+                cand_elo = float(cand_row['elo'])
                 elapsed = (time.monotonic() - t0) / 60.0
-                parts = []
-                for sc in eval_seats:
-                    ev = ev_map[sc]
-                    parts.append(
-                        f'{sc}p:{ev.rl_avg_score:.2f}/{ev.base_avg_score:.2f}({ev.rl_win_rate*100:.0f}%)'
-                    )
-                avg_throw_ok = float(np.mean([ev.rl_throw_success for ev in ev_map.values()])) * 100
-                avg_throws = float(np.mean([ev.rl_throws_per_game for ev in ev_map.values()]))
+                seat_str = ' | '.join(
+                    f"{sc}p:{cand_row['elo_by_seats'][str(sc)]:.0f}" for sc in eval_seats
+                )
+                champ_str = f' vs champ={champ_elo:.1f}' if champ_elo is not None else ''
                 print(
-                    f'  >> EVAL ({elapsed:.1f}m, ratio={mean_ratio:.3f}, throws={avg_throws:.2f}@{avg_throw_ok:.0f}%): '
-                    + ' | '.join(parts),
+                    f"  >> LEAGUE ELO ({elapsed:.1f}m, {report['total_games']}g): "
+                    f"cand={cand_elo:.1f}±{cand_row['ci95']:.1f}{champ_str} "
+                    f"(throws={cand_row['throws_per_game']:.2f}@{cand_row['throw_success']*100:.0f}%) | {seat_str}",
                     flush=True,
                 )
 
+                promoted = (best_actor_w is None) or (champ_elo is not None and cand_elo > champ_elo) or (cand_elo > best_elo)
                 ckpt_data = {
                     'iter': it,
                     'total_games': total_games,
@@ -516,12 +552,13 @@ def train(args: argparse.Namespace) -> None:
                     'pass_opt': pass_opt.state_dict(),
                     'play_opt': play_opt.state_dict(),
                     'pool': pool.state_dict(),
-                    'best_mean_ratio': min(best_mean_ratio, mean_ratio),
+                    'best_elo': max(best_elo, cand_elo),
                 }
                 torch.save(ckpt_data, ckpt_dir / 'latest.pt')
 
-                if mean_ratio < best_mean_ratio:
-                    best_mean_ratio = mean_ratio
+                if promoted and cand_elo >= best_elo:
+                    best_elo = cand_elo
+                    best_actor_w = {k: v.copy() for k, v in eval_w.items()}
                     torch.save(ckpt_data, ckpt_dir / 'best.pt')
                     agent.export_lightweight(
                         export_path,
@@ -529,19 +566,12 @@ def train(args: argparse.Namespace) -> None:
                             'iter': it,
                             'total_games': total_games,
                             'seats': list(eval_seats),
-                            'mean_score_ratio': round(mean_ratio, 4),
-                            'eval': {
-                                str(sc): {
-                                    'rl_avg': round(ev.rl_avg_score, 3),
-                                    'base_avg': round(ev.base_avg_score, 3),
-                                    'win_rate': round(ev.rl_win_rate, 4),
-                                }
-                                for sc, ev in ev_map.items()
-                            },
+                            'elo': round(cand_elo, 1),
+                            'elo_by_seats': cand_row['elo_by_seats'],
                         },
                     )
                     print(
-                        f'  ** New BEST unified model exported -> {export_path} (ratio={best_mean_ratio:.4f}) **',
+                        f'  ** New CHAMPION exported -> {export_path} (Elo={best_elo:.1f}) **',
                         flush=True,
                     )
 
@@ -560,14 +590,17 @@ def parse_args() -> argparse.Namespace:
     p.add_argument('--gae-lambda', type=float, default=0.95)
     p.add_argument('--ent-start', type=float, default=0.020)
     p.add_argument('--ent-end', type=float, default=0.002)
-    p.add_argument('--past-prob', type=float, default=0.25)
-    p.add_argument('--heuristic-prob', type=float, default=0.06)
+    p.add_argument('--past-prob', type=float, default=0.30)
+    p.add_argument('--heuristic-prob', type=float, default=0.0)
     p.add_argument('--pool-interval', type=int, default=15)
     p.add_argument('--log-interval', type=int, default=5)
     p.add_argument('--eval-interval', type=int, default=20)
     p.add_argument('--checkpoint-dir', type=str, default='checkpoints/rl_unified')
     p.add_argument('--export-path', type=str, default=str(DEFAULT_WEIGHTS_PATH))
     p.add_argument('--resume', type=str, default='')
+    p.add_argument('--reset-best', action='store_true')
+    p.add_argument('--snapshot-dir', type=str, default='')
+    p.add_argument('--snapshot-interval', type=int, default=50)
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--cpu', action='store_true')
     return p.parse_args()

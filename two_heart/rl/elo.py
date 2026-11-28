@@ -1,0 +1,400 @@
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random as py_random
+import time
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+from ..logic.computer import (
+    heuristic_pass_cards as heuristic_pass, heuristic_play_cards as heuristic_play,
+)
+from ..logic.rl_policy import DEFAULT_WEIGHTS_PATH, load_weights_file
+from .env import TwoHeartEnv
+from .eval import make_fixed_deals
+from .worker import _sample_pass_np, _sample_play_np
+
+
+ANCHOR_NAME = 'heuristic'
+ANCHOR_ELO = 1000.0
+ELO_SCALE = 400.0 / math.log(10.0)
+
+
+@dataclass
+class AgentSpec:
+    name: str
+    kind: str  # 'heuristic' | 'random' | 'rl'
+    weights: dict[str, np.ndarray] | None = None
+    path: str | None = None
+
+
+def load_agent_spec(spec_str: str) -> AgentSpec:
+    """Parse agent spec: 'heuristic', 'random', 'name=path/to/weights.thw', or 'path/to/weights.thw'."""
+    if spec_str == 'heuristic':
+        return AgentSpec(name='heuristic', kind='heuristic')
+    if spec_str == 'random':
+        return AgentSpec(name='random', kind='random')
+    if '=' in spec_str:
+        name, path_str = spec_str.split('=', 1)
+    else:
+        path_str = spec_str
+        name = Path(path_str).stem
+    w, _ = load_weights_file(path_str)
+    return AgentSpec(name=name, kind='rl', weights=w, path=str(Path(path_str)))
+
+
+def _play_elo_batch(args: tuple) -> list[dict]:
+    """Worker: play a list of (deal_id, seat_count, hands, pass_offset, seat_agent_names) games."""
+    agent_map, tasks, seed = args
+    py_rng = py_random.Random(seed)
+    np_rng = np.random.default_rng(seed)
+
+    outcomes: list[dict] = []
+    for deal_id, seat_count, hands, pass_offset, seat_names in tasks:
+        env = TwoHeartEnv(seat_count=seat_count, rng=py_rng)
+        env.reset(seat_count=seat_count, hands=hands, pass_offset=pass_offset)
+
+        for seat in range(seat_count):
+            spec = agent_map[seat_names[seat]]
+            if spec['kind'] == 'heuristic':
+                for c in heuristic_pass(env.hands[seat]):
+                    env.step_pass_card(seat, c)
+            elif spec['kind'] == 'random':
+                for c in py_rng.sample(env.hands[seat], 3):
+                    env.step_pass_card(seat, c)
+            else:
+                for _ in range(3):
+                    obs, _, mask, t2c = env.get_pass_state(seat)
+                    chosen_t, _ = _sample_pass_np(spec['weights'], obs, mask, np_rng, greedy=True)
+                    env.step_pass_card(seat, t2c[chosen_t])
+        env.finish_pass_phase()
+
+        while env.phase == 'play':
+            seat = env.turn
+            spec = agent_map[seat_names[seat]]
+            if spec['kind'] == 'heuristic':
+                recipient = (seat + env.pass_offset) % seat_count
+                cards = heuristic_play(
+                    env.hands[seat],
+                    env.plays,
+                    first=(env.trick_number == 1 and not env.plays),
+                    hearts_broken=env.hearts_broken,
+                    last=(len(env.plays) + 1 == seat_count),
+                    seat_count=seat_count,
+                    tricks=env.tricks,
+                    seat=seat,
+                    passed=(recipient, env.pass_selected[seat]),
+                )
+            elif spec['kind'] == 'random':
+                _, _, _, cands, _ = env.get_play_state()
+                cards = py_rng.choice(cands)
+            else:
+                _, obs, _, cands, act_feats = env.get_play_state()
+                idx, _ = _sample_play_np(spec['weights'], obs, act_feats, np_rng, greedy=True)
+                cards = cands[idx]
+            env.step_play(cards)
+
+        outcomes.append({
+            'deal_id': deal_id,
+            'seat_count': seat_count,
+            'names': seat_names,
+            'added': list(env.added),
+            'throws_att': list(env.throws_attempted),
+            'throws_ok': list(env.throws_succeeded),
+        })
+    return outcomes
+
+
+def fit_bradley_terry_elo(
+    names: list[str],
+    pair_wins: np.ndarray,
+    *,
+    anchor_name: str = ANCHOR_NAME,
+    anchor_elo: float = ANCHOR_ELO,
+    prior_draws: float = 0.25,
+    max_iters: int = 500,
+    tol: float = 1e-8,
+) -> dict[str, float]:
+    """Compute order-invariant Bradley-Terry MLE Elo ratings using Hunter's MM algorithm.
+
+    pair_wins[i, j] = number of pairwise wins (draws count as 0.5 each) of player i over player j.
+    A tiny symmetric prior_draws regularizer keeps ratings finite even for undefeated players.
+    """
+    n = len(names)
+    if n == 0:
+        return {}
+    if n == 1:
+        return {names[0]: anchor_elo}
+
+    W = pair_wins.astype(np.float64).copy()
+    # Add tiny symmetric prior only on pairs that exist to guarantee a connected graph
+    for i in range(n):
+        for j in range(n):
+            if i != j:
+                W[i, j] += prior_draws
+    N = W + W.T
+    wins_i = W.sum(axis=1)
+
+    p = np.ones(n, dtype=np.float64)
+    for _ in range(max_iters):
+        denom = np.zeros(n, dtype=np.float64)
+        for i in range(n):
+            for j in range(n):
+                if i != j and N[i, j] > 0.0:
+                    denom[i] += N[i, j] / (p[i] + p[j])
+        p_new = np.where(denom > 0.0, wins_i / np.maximum(denom, 1e-12), p)
+        # Normalize geometric mean to 1 for numerical stability
+        p_new /= math.exp(float(np.mean(np.log(np.maximum(p_new, 1e-15)))))
+        if np.max(np.abs(np.log(p_new) - np.log(p))) < tol:
+            p = p_new
+            break
+        p = p_new
+
+    ratings = np.log(np.maximum(p, 1e-15)) * ELO_SCALE
+    anchor_idx = names.index(anchor_name) if anchor_name in names else 0
+    ratings = ratings - ratings[anchor_idx] + anchor_elo
+    return {name: float(ratings[i]) for i, name in enumerate(names)}
+
+
+def _outcomes_to_pair_matrix(outcomes: list[dict], name_to_idx: dict[str, int]) -> np.ndarray:
+    """Convert multi-player game outcomes into pairwise win/draw counts (lower added score wins)."""
+    n = len(name_to_idx)
+    W = np.zeros((n, n), dtype=np.float64)
+    for out in outcomes:
+        s_names = out['names']
+        added = out['added']
+        m = len(s_names)
+        # Weight each unordered pair by 1/(m-1) so every game contributes equal total weight per seat
+        # regardless of whether it's a 3-player or 7-player table!
+        weight = 1.0 / float(m - 1)
+        for i in range(m):
+            ai = name_to_idx[s_names[i]]
+            for j in range(i + 1, m):
+                aj = name_to_idx[s_names[j]]
+                if ai == aj:
+                    continue
+                if added[i] < added[j]:
+                    W[ai, aj] += weight
+                elif added[j] < added[i]:
+                    W[aj, ai] += weight
+                else:
+                    W[ai, aj] += 0.5 * weight
+                    W[aj, ai] += 0.5 * weight
+    return W
+
+
+def compute_elo_with_ci(
+    names: list[str],
+    outcomes: list[dict],
+    *,
+    anchor_name: str = ANCHOR_NAME,
+    anchor_elo: float = ANCHOR_ELO,
+    bootstrap_samples: int = 200,
+    seed: int = 12345,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Compute Bradley-Terry MLE Elo + 95% confidence interval by deal-level bootstrap."""
+    name_to_idx = {name: i for i, name in enumerate(names)}
+    W = _outcomes_to_pair_matrix(outcomes, name_to_idx)
+    point_elo = fit_bradley_terry_elo(names, W, anchor_name=anchor_name, anchor_elo=anchor_elo)
+
+    # Group outcomes by (seat_count, deal_id) so bootstrap resamples independent deals
+    by_deal: dict[tuple[int, int], list[dict]] = {}
+    for out in outcomes:
+        by_deal.setdefault((out['seat_count'], out['deal_id']), []).append(out)
+    deal_keys = list(by_deal.keys())
+    if bootstrap_samples <= 0 or len(deal_keys) < 4:
+        return point_elo, {name: 0.0 for name in names}
+
+    deal_matrices = [_outcomes_to_pair_matrix(by_deal[k], name_to_idx) for k in deal_keys]
+    rng = np.random.default_rng(seed)
+    boot_vals: dict[str, list[float]] = {name: [] for name in names}
+    num_deals = len(deal_matrices)
+    stacked = np.stack(deal_matrices, axis=0)
+
+    for _ in range(bootstrap_samples):
+        idxs = rng.integers(0, num_deals, size=num_deals)
+        W_b = stacked[idxs].sum(axis=0)
+        elo_b = fit_bradley_terry_elo(names, W_b, anchor_name=anchor_name, anchor_elo=anchor_elo)
+        for name in names:
+            boot_vals[name].append(elo_b[name])
+
+    ci95 = {}
+    for name in names:
+        arr = np.asarray(boot_vals[name], dtype=np.float64)
+        lo, hi = np.percentile(arr, [2.5, 97.5])
+        ci95[name] = float((hi - lo) / 2.0)
+    return point_elo, ci95
+
+
+def _build_tournament_schedule(
+    names: list[str],
+    seat_counts: tuple[int, ...],
+    deals_per_seat: dict[int, int],
+    seed: int,
+) -> list[tuple[int, int, list[list[int]], int, tuple[str, ...]]]:
+    """Create balanced duplicate-deal multi-player tables across all agents and table sizes."""
+    rng = py_random.Random(seed)
+    tasks: list[tuple[int, int, list[list[int]], int, tuple[str, ...]]] = []
+
+    for sc in seat_counts:
+        deals = make_fixed_deals(sc, deals_per_seat[sc], seed=seed)
+        for deal_id, (hands, pass_offset) in enumerate(deals):
+            # Sample a diverse table lineup of `sc` seats containing at least 2 distinct agents
+            if len(names) >= sc:
+                lineup = rng.sample(names, k=sc)
+            else:
+                # Include every agent at least once, then fill remaining seats randomly
+                lineup = list(names) + [rng.choice(names) for _ in range(sc - len(names))]
+                rng.shuffle(lineup)
+            # Duplicate-rotate lineup across ALL `sc` seat positions so deal luck cancels out!
+            for rot in range(sc):
+                rotated = tuple(lineup[(i + rot) % sc] for i in range(sc))
+                tasks.append((deal_id, sc, hands, pass_offset, rotated))
+    return tasks
+
+
+def run_elo_tournament(
+    agents: list[AgentSpec],
+    *,
+    seat_counts: tuple[int, ...] = (3, 4, 5, 6, 7),
+    deals_per_seat: dict[int, int] | None = None,
+    seed: int = 7777,
+    workers: int = 10,
+    executor: ProcessPoolExecutor | None = None,
+) -> dict:
+    """Run a parallel multi-player duplicate-deal tournament and compute Elo ratings."""
+    default_deals = {3: 45, 4: 36, 5: 30, 6: 26, 7: 22}
+    counts = deals_per_seat or {sc: default_deals.get(sc, 24) for sc in seat_counts}
+    names = [a.name for a in agents]
+    agent_map = {a.name: {'kind': a.kind, 'weights': a.weights} for a in agents}
+    tasks = _build_tournament_schedule(names, seat_counts, counts, seed=seed)
+
+    own_exec = executor is None
+    if own_exec:
+        executor = ProcessPoolExecutor(max_workers=workers)
+    try:
+        chunks = [tasks[i::workers] for i in range(workers)]
+        worker_args = [
+            (agent_map, ch, seed + 1009 * idx)
+            for idx, ch in enumerate(chunks) if ch
+        ]
+        all_outcomes: list[dict] = []
+        for res in executor.map(_play_elo_batch, worker_args):
+            all_outcomes.extend(res)
+    finally:
+        if own_exec:
+            executor.shutdown(wait=True)
+
+    overall_elo, overall_ci = compute_elo_with_ci(names, all_outcomes, seed=seed + 1)
+
+    by_seat_elo: dict[int, dict[str, float]] = {}
+    for sc in seat_counts:
+        sc_outcomes = [o for o in all_outcomes if o['seat_count'] == sc]
+        elo_sc, _ = compute_elo_with_ci(names, sc_outcomes, bootstrap_samples=0)
+        by_seat_elo[sc] = elo_sc
+
+    # Per-agent summary stats
+    games_played = {name: 0 for name in names}
+    score_ratio_sum = {name: 0.0 for name in names}
+    win_sum = {name: 0.0 for name in names}
+    throw_att = {name: 0 for name in names}
+    throw_ok = {name: 0 for name in names}
+
+    for out in all_outcomes:
+        sc = out['seat_count']
+        eq_score = 52.0 / sc
+        min_a = min(out['added'])
+        winners = [i for i, a in enumerate(out['added']) if a == min_a]
+        for i, name in enumerate(out['names']):
+            games_played[name] += 1
+            score_ratio_sum[name] += out['added'][i] / eq_score
+            if i in winners:
+                win_sum[name] += 1.0 / len(winners)
+            throw_att[name] += out['throws_att'][i]
+            throw_ok[name] += out['throws_ok'][i]
+
+    leaderboard = []
+    for name in sorted(names, key=lambda n: overall_elo[n], reverse=True):
+        gp = max(1, games_played[name])
+        leaderboard.append({
+            'name': name,
+            'elo': round(overall_elo[name], 1),
+            'ci95': round(overall_ci[name], 1),
+            'games': games_played[name],
+            'score_ratio': round(score_ratio_sum[name] / gp, 4),
+            'win_rate': round(win_sum[name] / gp, 4),
+            'throws_per_game': round(throw_att[name] / gp, 3),
+            'throw_success': round(throw_ok[name] / max(1, throw_att[name]), 4),
+            'elo_by_seats': {str(sc): round(by_seat_elo[sc][name], 1) for sc in seat_counts},
+        })
+
+    return {
+        'anchor': {'name': ANCHOR_NAME, 'elo': ANCHOR_ELO},
+        'total_games': len(all_outcomes),
+        'seat_counts': list(seat_counts),
+        'leaderboard': leaderboard,
+    }
+
+
+def format_leaderboard(report: dict) -> str:
+    seats = report['seat_counts']
+    seat_hdr = '  '.join(f'{sc}P'.rjust(6) for sc in seats)
+    lines = [
+        f"=== Two Heart Elo Leaderboard ({report['total_games']} duplicate games, anchor: {report['anchor']['name']}={report['anchor']['elo']:.0f}) ===",
+        f"{'Agent':<22} {'Elo':>7} {'±95%':>6} {'Games':>6} {'Ratio':>6} {'Win%':>6} {'Throw':>11} | {seat_hdr}",
+        '-' * (74 + 8 * len(seats)),
+    ]
+    for row in report['leaderboard']:
+        seat_cols = '  '.join(f"{row['elo_by_seats'][str(sc)]:6.0f}" for sc in seats)
+        t_str = f"{row['throws_per_game']:.2f}({row['throw_success']*100:3.0f}%)"
+        lines.append(
+            f"{row['name']:<22} {row['elo']:7.1f} {row['ci95']:6.1f} {row['games']:6d} "
+            f"{row['score_ratio']:6.3f} {row['win_rate']*100:5.1f}% {t_str:>11} | {seat_cols}"
+        )
+    return '\n'.join(lines)
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description='Run multi-player Bradley-Terry Elo tournament for Two Heart agents.')
+    p.add_argument(
+        '--agents',
+        nargs='+',
+        default=['heuristic', 'random', f'current={DEFAULT_WEIGHTS_PATH}'],
+        help="Agent specs: 'heuristic', 'random', 'name=path.thw', or 'path.thw'.",
+    )
+    p.add_argument('--seats', type=str, default='3,4,5,6,7')
+    p.add_argument('--scale', type=float, default=1.0, help='Deal count multiplier.')
+    p.add_argument('--seed', type=int, default=7777)
+    p.add_argument('--workers', type=int, default=min(10, os.cpu_count() or 4))
+    p.add_argument('--out', type=str, default='checkpoints/elo_leaderboard.json')
+    args = p.parse_args()
+
+    seat_counts = tuple(int(s) for s in args.seats.split(','))
+    base_deals = {3: 45, 4: 36, 5: 30, 6: 26, 7: 22}
+    deals = {sc: max(2, int(round(base_deals[sc] * args.scale))) for sc in seat_counts}
+    agents = [load_agent_spec(spec) for spec in args.agents]
+
+    t0 = time.monotonic()
+    report = run_elo_tournament(
+        agents, seat_counts=seat_counts, deals_per_seat=deals,
+        seed=args.seed, workers=args.workers,
+    )
+    dt = time.monotonic() - t0
+    print(format_leaderboard(report))
+    print(f'\nFinished in {dt:.1f}s.')
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding='utf-8')
+        print(f'Saved leaderboard JSON -> {out_path}')
+
+
+if __name__ == '__main__':
+    main()

@@ -99,6 +99,7 @@ def rollout_worker_task(args: tuple) -> dict:
     pass_act_list: list[int] = []
     pass_lp_list: list[float] = []
     pass_rew_list: list[float] = []
+    pass_seat_list: list[int] = []
 
     play_obs_list: list[list[float]] = []
     play_crit_list: list[list[float]] = []
@@ -106,6 +107,7 @@ def rollout_worker_task(args: tuple) -> dict:
     play_act_list: list[int] = []
     play_lp_list: list[float] = []
     play_rew_list: list[float] = []
+    play_seat_list: list[int] = []
 
     # Each trajectory entry is (pass_indices, play_indices)
     traj_index_pairs: list[tuple[list[int], list[int]]] = []
@@ -156,6 +158,7 @@ def rollout_worker_task(args: tuple) -> dict:
                         pass_act_list.append(chosen_t)
                         pass_lp_list.append(lp)
                         pass_rew_list.append(0.0)
+                        pass_seat_list.append(seat_count)
                         seat_pass_idx[seat].append(idx)
 
         env.finish_pass_phase()
@@ -190,6 +193,7 @@ def rollout_worker_task(args: tuple) -> dict:
                     play_act_list.append(act_idx)
                     play_lp_list.append(lp)
                     play_rew_list.append(0.0)
+                    play_seat_list.append(seat_count)
                     seat_play_idx[seat].append(idx)
 
             rewards = env.step_play(cards)
@@ -229,6 +233,7 @@ def rollout_worker_task(args: tuple) -> dict:
         'pass_act': np.asarray(pass_act_list, dtype=np.int64),
         'pass_lp': np.asarray(pass_lp_list, dtype=np.float32),
         'pass_rew': np.asarray(pass_rew_list, dtype=np.float32),
+        'pass_seats': np.asarray(pass_seat_list, dtype=np.int32),
         'play_obs': np.asarray(play_obs_list, dtype=np.float32).reshape(n_play, PLAY_OBS_DIM),
         'play_crit': np.asarray(play_crit_list, dtype=np.float32).reshape(n_play, PLAY_CRITIC_DIM),
         'play_af': play_af_arr,
@@ -236,6 +241,7 @@ def rollout_worker_task(args: tuple) -> dict:
         'play_act': np.asarray(play_act_list, dtype=np.int64),
         'play_lp': np.asarray(play_lp_list, dtype=np.float32),
         'play_rew': np.asarray(play_rew_list, dtype=np.float32),
+        'play_seats': np.asarray(play_seat_list, dtype=np.int32),
         'trajs': traj_index_pairs,
         'games': len(seat_counts),
         'shoots': shoots,
