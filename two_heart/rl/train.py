@@ -338,8 +338,10 @@ def ppo_update_play(
 
             vals = agent.play_critic(critic[idx])
             vf_loss = F.mse_loss(vals, rets[idx])
+            obs_v = agent.play_actor.obs_value(obs[idx], detach_state=True)
+            obs_vf_loss = F.mse_loss(obs_v, rets[idx])
 
-            loss = pg_loss + vf_coef * vf_loss - ent_coef * ent
+            loss = pg_loss + vf_coef * vf_loss + 0.5 * obs_vf_loss - ent_coef * ent
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             nn.utils.clip_grad_norm_(
@@ -362,6 +364,15 @@ def ppo_update_play(
         'play_ent': ent_sum / max(1, steps),
         'play_kl': kl_sum / max(1, steps),
     }
+
+
+def _save_checkpoint(data: dict, path: Path) -> None:
+    temp_path = path.with_suffix(f'.{os.getpid()}.tmp')
+    try:
+        torch.save(data, temp_path)
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
 
 def train(args: argparse.Namespace) -> None:
@@ -402,17 +413,39 @@ def train(args: argparse.Namespace) -> None:
     best_elo = -float('inf')
     best_actor_w: dict[str, np.ndarray] | None = None
 
-    if args.resume and Path(args.resume).is_file():
-        ckpt = torch.load(args.resume, map_location=device, weights_only=False)
+    if args.resume:
+        resume_path = Path(args.resume)
+        ckpt = torch.load(resume_path, map_location='cpu', weights_only=False)
         agent.load_state_dict(ckpt['agent'])
         pass_opt.load_state_dict(ckpt['pass_opt'])
         play_opt.load_state_dict(ckpt['play_opt'])
         start_iter = int(ckpt.get('iter', 0)) + 1
         total_games = int(ckpt.get('total_games', 0))
-        best_elo = -float('inf') if args.reset_best else float(ckpt.get('best_elo', -float('inf')))
         if 'pool' in ckpt:
             pool.load_state_dict(ckpt['pool'])
-        best_actor_w = agent.actor_numpy_weights()
+        if not args.reset_best:
+            best_elo = float(ckpt.get('best_elo', -float('inf')))
+            best_actor_w = ckpt.get('best_actor_w')
+            if best_actor_w is None and np.isfinite(best_elo):
+                # Older latest.pt files stored the champion only in a sibling best.pt.
+                best_path = resume_path.with_name('best.pt')
+                if best_path.is_file():
+                    best = ckpt if best_path == resume_path else torch.load(
+                        best_path, map_location='cpu', weights_only=False,
+                    )
+                    if best['iter'] < start_iter and best.get('best_elo') == best_elo:
+                        best_actor_w = {
+                            f'{prefix}.{name}': tensor.numpy().copy()
+                            for prefix in ('pass', 'play')
+                            for key, tensor in best['agent'].items()
+                            if key.startswith(f'{prefix}_actor.')
+                            for name in (key.split('.', 1)[1],)
+                        }
+                if best_actor_w is None:
+                    raise ValueError(
+                        f'Champion weights missing for {resume_path}. Restore its best.pt '
+                        'or use --reset-best to start a new league champion.'
+                    )
         print(
             f'Resumed from {args.resume} at iter {start_iter} '
             f'(games={total_games}, pool={len(pool.snapshots)}, best_elo={best_elo:.1f})',
@@ -544,7 +577,10 @@ def train(args: argparse.Namespace) -> None:
                     flush=True,
                 )
 
-                promoted = (best_actor_w is None) or (champ_elo is not None and cand_elo > champ_elo) or (cand_elo > best_elo)
+                promoted = (best_actor_w is None) or (champ_elo is not None and cand_elo > champ_elo)
+                if promoted:
+                    best_elo = cand_elo
+                    best_actor_w = eval_w
                 ckpt_data = {
                     'iter': it,
                     'total_games': total_games,
@@ -552,14 +588,13 @@ def train(args: argparse.Namespace) -> None:
                     'pass_opt': pass_opt.state_dict(),
                     'play_opt': play_opt.state_dict(),
                     'pool': pool.state_dict(),
-                    'best_elo': max(best_elo, cand_elo),
+                    'best_elo': best_elo,
+                    'best_actor_w': best_actor_w,
                 }
-                torch.save(ckpt_data, ckpt_dir / 'latest.pt')
+                _save_checkpoint(ckpt_data, ckpt_dir / 'latest.pt')
 
-                if promoted and cand_elo >= best_elo:
-                    best_elo = cand_elo
-                    best_actor_w = {k: v.copy() for k, v in eval_w.items()}
-                    torch.save(ckpt_data, ckpt_dir / 'best.pt')
+                if promoted:
+                    _save_checkpoint(ckpt_data, ckpt_dir / 'best.pt')
                     agent.export_lightweight(
                         export_path,
                         meta={

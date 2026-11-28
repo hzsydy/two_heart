@@ -6,15 +6,22 @@ import time
 import unittest
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from itertools import combinations
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from two_heart.logic.candidates import canonical_key, play_candidates
 from two_heart.logic.computer import (
     pass_cards as computer_pass, play_cards as computer_play, sample_suit_hands, table_cards,
 )
 from two_heart.logic.game import (
     CLUB_TWO, DECK, SUITS, RuleError, card_rank, card_suit, deal_hands, deck_for_seats,
     follow_hint, follow_suggestions, trick_result, validate_follow, validate_lead,
+)
+from two_heart.logic.rl_policy import (
+    LightweightRLPolicy, _avoid_avoidable_big_take, _avoid_last_seat_self_feed,
+    _avoid_self_feed_discard, _prefer_lower_exposure_lead, _sample_opponent_hands,
 )
 from two_heart.rooms import Player, Room, Rooms
 from two_heart.server import GameServer
@@ -28,6 +35,183 @@ def cards(suit, *ranks):
             if (card_suit(card), card_rank(card)) == (suit, rank) and card not in picked
         ))
     return picked
+
+
+class CandidateTests(unittest.TestCase):
+    def test_tractor_leads_keep_full_run_and_highest_two_pairs(self):
+        hand = cards('c', 3, 3, 4, 4, 5, 5, 6, 6)
+        candidates = play_candidates(hand, [], first=False, hearts_broken=True)
+        tractors = {canonical_key(action) for action in candidates if len(action) >= 4}
+        self.assertEqual(tractors, {canonical_key(hand), canonical_key(cards('c', 5, 5, 6, 6))})
+
+    def test_lead_budget_keeps_singles_and_pairs_across_suits(self):
+        paired_ranks = (3, 4, 5, 7, 8, 9)
+        hand = [
+            *cards('s', *(rank for rank in paired_ranks for _ in range(2))),
+            *cards('c', *(rank for rank in paired_ranks for _ in range(2))),
+            *cards('d', *range(3, 14)),
+        ]
+        candidates = play_candidates(hand, [], first=False, hearts_broken=True)
+        keys = {canonical_key(action) for action in candidates}
+        self.assertEqual(len(candidates), 44)
+        for card in hand:
+            self.assertIn(canonical_key([card]), keys)
+        for suit in ('s', 'c'):
+            for rank in paired_ranks:
+                self.assertIn(canonical_key(cards(suit, rank, rank)), keys)
+
+    def test_short_follow_enumerates_small_discard_sets(self):
+        lead = cards('c', 7, 7, 8, 8)
+        suited, off = cards('c', 10, 11), cards('h', 15, 16) + cards('d', 14, 2, 3)
+        candidates = play_candidates(suited + off, [{'seat': 0, 'cards': lead}], first=False, hearts_broken=True)
+        keys = {canonical_key(action) for action in candidates}
+        self.assertEqual(keys, {canonical_key(suited + list(picked)) for picked in combinations(off, 2)})
+
+    def test_large_discard_set_can_use_either_joker_on_its_own(self):
+        lead = cards('c', 7, 7)
+        small, big = cards('h', 15, 16)
+        hand = [small, big] + cards('h', 2, 3, 4) + cards('s', 3, 4, 5, 12) + cards('d', 6, 14)
+        plays = [{'seat': 0, 'cards': lead}, {'seat': 1, 'cards': cards('h', 16, 16)[1:] + cards('d', 7)}]
+        candidates = play_candidates(hand, plays, first=False, hearts_broken=True)
+        keys = {canonical_key(action) for action in candidates}
+        self.assertIn(canonical_key([big] + cards('d', 14)), keys)
+        self.assertIn(canonical_key([small] + cards('s', 12)), keys)
+        for action in candidates:
+            self.assertLessEqual(set(action), set(hand))
+            validate_follow(hand, action, lead)
+
+
+class SearchTests(unittest.TestCase):
+    def test_policy_replaces_a_last_seat_scoring_discard_while_keeping_the_winner(self):
+        policy = LightweightRLPolicy(use_search=False)
+        ace = cards('s', 14)
+        heart = cards('h', 13)
+        diamond = cards('d', 14)
+        plays = [{'seat': 0, 'cards': cards('s', 2, 5)}, {'seat': 1, 'cards': cards('s', 7, 8)}]
+        with patch.object(policy, '_play_scores', return_value=[10, 0]):
+            action = policy.select_play(
+                hand=ace + heart + diamond, plays=plays, first=False, hearts_broken=True,
+                seat=2, tricks=[], round_scores=[12, 9, 4],
+            )
+        self.assertEqual(set(action), set(ace + diamond))
+
+    def test_last_seat_keeps_points_that_block_an_opponents_moon(self):
+        plays = [{'seat': 0, 'cards': cards('c', 2, 3)}, {'seat': 1, 'cards': cards('h', 4, 5)}]
+        chosen = cards('c', 14) + cards('h', 13)
+        alternative = cards('c', 14) + cards('d', 14)
+        actual = _avoid_last_seat_self_feed(chosen, [chosen, alternative], plays, [47, 0, 0], 2)
+        self.assertEqual(actual, chosen)
+
+    def test_void_throw_is_compared_to_a_single_with_less_opponent_discard_capacity(self):
+        chosen = cards('c', 5, 6, 9, 13)
+        single = cards('c', 9)
+        left = cards('h', 7, 10) + cards('d', 12, 14)
+        right = cards('s', 3, 4) + cards('d', 4, 10)
+        worlds = [{1: left, 2: right}, {1: right, 2: left}]
+        self.assertEqual(_prefer_lower_exposure_lead(chosen, [single], worlds, 0, 3), single)
+        no_points = [{1: cards('s', 2, 5, 6, 7), 2: right}]
+        self.assertEqual(_prefer_lower_exposure_lead(chosen, [single], no_points, 0, 3), chosen)
+
+    def test_queen_pair_lead_compares_risk_even_if_most_samples_dump_it(self):
+        queens = cards('s', 12, 12)
+        single = cards('c', 3)
+        paired = {1: cards('s', 4, 4) + cards('c', 5), 2: cards('s', 6, 6) + cards('c', 7)}
+        unpaired = {1: cards('s', 4, 6) + cards('c', 5), 2: paired[2]}
+        compare = dict(seat=0, seat_count=3, protect_queen_pair=True)
+        self.assertEqual(_prefer_lower_exposure_lead(queens, [single], [paired, unpaired, unpaired], **compare), single)
+        self.assertEqual(_prefer_lower_exposure_lead(queens, [single], [unpaired], **compare), queens)
+
+    def test_sampled_hands_respect_voids_even_when_greedy_assignment_can_fail(self):
+        unseen = {suit: cards(suit, 4) for suit in SUITS}
+        voids = [set(), {'h', 'd'}, {'s', 'd'}, {'h', 'c'}, {'s', 'c'}]
+        worlds = _sample_opponent_hands(
+            seat=0, seat_count=5, hand_len=1, plays=[], unseen_by_suit=unseen,
+            void_by_seat=voids, passed_cards=None, pass_offset=1, num_samples=30,
+        )
+        self.assertEqual(len(worlds), 30)
+        for hands in worlds:
+            self.assertCountEqual([c for hand in hands.values() for c in hand], sum(unseen.values(), []))
+            for seat, hand in hands.items():
+                self.assertEqual(len(hand), 1)
+                self.assertNotIn(card_suit(hand[0]), voids[seat])
+
+    def test_sampled_hands_keep_known_pass_and_current_trick_hand_sizes(self):
+        unseen = {suit: cards(suit, 4) for suit in SUITS}
+        passed = unseen['s'] + cards('c', 2)
+        worlds = _sample_opponent_hands(
+            seat=0, seat_count=4, hand_len=2,
+            plays=[{'seat': 2, 'cards': cards('c', 2)}, {'seat': 3, 'cards': cards('c', 3)}],
+            unseen_by_suit=unseen, void_by_seat=[set(), set(), {'s'}, {'s'}],
+            passed_cards=passed, pass_offset=1, num_samples=10,
+        )
+        self.assertEqual(len(worlds), 10)
+        for hands in worlds:
+            self.assertEqual([len(hands[seat]) for seat in (1, 2, 3)], [2, 1, 1])
+            self.assertIn(passed[0], hands[1])
+            self.assertNotIn(passed[1], hands[1])
+
+    def test_non_last_self_feed_replaces_points_on_high_win_prob_and_uses_hand_fallback(self):
+        plays = [{'seat': 0, 'cards': cards('c', 7, 7)}]
+        chosen = cards('c', 14) + cards('h', 12)
+        alt_high = cards('c', 14) + cards('d', 14)
+        alt_low = cards('c', 14) + cards('d', 3)
+        # Picks lower-point option with higher policy logit when win_prob is high
+        actual = _avoid_self_feed_discard(
+            chosen, [chosen, alt_low, alt_high], plays, [10, 5, 3, 2], 1,
+            logits=[10.0, 1.0, 5.0], win_prob=0.75,
+        )
+        self.assertEqual(actual, alt_high)
+        # Keeps heart dump when win_prob is very low
+        kept = _avoid_self_feed_discard(
+            chosen, [chosen, alt_high], plays, [10, 5, 3, 2], 1,
+            logits=[10.0, 5.0], win_prob=0.10,
+        )
+        self.assertEqual(kept, chosen)
+        # Protects against gambling ♠Q onto own winning play even at 20% win prob
+        sq_chosen = cards('c', 14) + cards('s', 12)
+        sq_fixed = _avoid_self_feed_discard(
+            sq_chosen, [sq_chosen, alt_high], plays, [10, 5, 3, 2], 1,
+            logits=[10.0, 5.0], win_prob=0.20,
+        )
+        self.assertEqual(sq_fixed, alt_high)
+        # Hand fallback works even if candidate truncation excluded the 0-pt discard
+        hand = cards('c', 14) + cards('h', 12) + cards('d', 14) + cards('d', 3)
+        fallback = _avoid_self_feed_discard(
+            chosen, [chosen], plays, [10, 5, 3, 2], 1, hand=hand, win_prob=0.80,
+        )
+        self.assertEqual(set(fallback), set(cards('c', 14) + cards('d', 14)))
+        validate_follow(hand, fallback, plays[0]['cards'])
+
+    def test_avoid_big_take_stops_duckable_joker_trump_but_allows_forced_win_joker_shed(self):
+        # Void on ♠Q trick: trumping with BJ when a duck exists must switch to duck
+        plays = [{'seat': 0, 'cards': cards('s', 12)}]
+        bj = cards('h', 16)
+        duck = cards('d', 14)
+        fixed = _avoid_avoidable_big_take(
+            bj, [bj, duck], plays, [5, 4, 3], 1, 3, logits=[10.0, 2.0],
+        )
+        self.assertEqual(fixed, duck)
+        # Forced-win short follow against tractor (♠3♠5♠6 already beats ♠J♠J♠Q♠Q♠K♠K):
+        # no legal duck exists, so shedding BJ + ♣A♣A instead of ♥Q♥Q♥K is kept!
+        tractor_plays = [{'seat': 0, 'cards': cards('s', 11, 11, 12, 12, 13, 13)}]
+        smart_bj = cards('s', 3, 5, 6) + cards('h', 16) + cards('c', 14, 14)
+        heart_alt = cards('s', 3, 5, 6) + cards('h', 12, 12, 13)
+        kept = _avoid_avoidable_big_take(
+            smart_bj, [smart_bj, heart_alt], tractor_plays, [5, 4, 3], 2, 3, logits=[10.0, 2.0],
+        )
+        self.assertEqual(kept, smart_bj)
+
+    def test_single_queen_lead_switches_away_when_no_higher_spade_can_beat_it(self):
+        sq = cards('s', 12)
+        safe = cards('c', 4)
+        worlds = [
+            {1: cards('s', 3, 5) + cards('c', 9), 2: cards('s', 6, 7) + cards('c', 10)},
+            {1: cards('s', 4, 8) + cards('c', 11), 2: cards('s', 9, 10) + cards('c', 8)},
+        ]
+        chosen = _prefer_lower_exposure_lead(
+            sq, [safe], worlds, seat=0, seat_count=3, protect_single_queen=True,
+        )
+        self.assertEqual(chosen, safe)
 
 
 class RulesTests(unittest.TestCase):

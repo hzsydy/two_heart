@@ -68,7 +68,8 @@ class PlayActor(nn.Module):
         state_hidden1: int = 320,
         state_hidden2: int = 256,
         act_hidden: int = 128,
-        scorer_hidden: int = 160,
+        scorer_hidden1: int = 192,
+        scorer_hidden2: int = 128,
     ) -> None:
         super().__init__()
         self.s_fc1 = nn.Linear(obs_dim, state_hidden1)
@@ -79,21 +80,40 @@ class PlayActor(nn.Module):
         self.a_fc1 = nn.Linear(act_dim, act_hidden)
         self.a_ln1 = nn.LayerNorm(act_hidden)
 
-        self.q_fc1 = nn.Linear(state_hidden2 + act_hidden, scorer_hidden)
-        self.q_head = nn.Linear(scorer_hidden, 1)
+        self.q_fc1 = nn.Linear(state_hidden2 + act_hidden, scorer_hidden1)
+        self.q_ln1 = nn.LayerNorm(scorer_hidden1)
+        self.q_fc2 = nn.Linear(scorer_hidden1, scorer_hidden2)
+        self.q_head = nn.Linear(scorer_hidden2, 1)
+
+        # Tiny partial-observation value head (trained on detached state embedding) for 1-trick PIMC search.
+        self.v_fc1 = nn.Linear(state_hidden2, 128)
+        self.v_head = nn.Linear(128, 1)
 
         _ortho_init(self.s_fc1)
         _ortho_init(self.s_fc2)
         _ortho_init(self.a_fc1)
         _ortho_init(self.q_fc1)
+        _ortho_init(self.q_fc2)
         _ortho_init(self.q_head, gain=0.01)
+        _ortho_init(self.v_fc1)
+        _ortho_init(self.v_head, gain=1.0)
+
+    def encode_state(self, obs: torch.Tensor) -> torch.Tensor:
+        s = F.relu(self.s_ln1(self.s_fc1(obs)))
+        return F.relu(self.s_ln2(self.s_fc2(s)))
+
+    def obs_value(self, obs: torch.Tensor, *, detach_state: bool = True) -> torch.Tensor:
+        s = self.encode_state(obs)
+        if detach_state:
+            s = s.detach()
+        return self.v_head(F.relu(self.v_fc1(s))).squeeze(-1)
 
     def forward(self, obs: torch.Tensor, act_feats: torch.Tensor) -> torch.Tensor:
-        s = F.relu(self.s_ln1(self.s_fc1(obs)))
-        s = F.relu(self.s_ln2(self.s_fc2(s)))
+        s = self.encode_state(obs)
         a = F.relu(self.a_ln1(self.a_fc1(act_feats)))
         s_exp = s.unsqueeze(1).expand(-1, a.size(1), -1)
-        h = F.relu(self.q_fc1(torch.cat([s_exp, a], dim=-1)))
+        h = F.relu(self.q_ln1(self.q_fc1(torch.cat([s_exp, a], dim=-1))))
+        h = F.relu(self.q_fc2(h))
         return self.q_head(h).squeeze(-1)
 
 

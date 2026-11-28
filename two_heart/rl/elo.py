@@ -8,6 +8,7 @@ import random as py_random
 import time
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from itertools import repeat
 from pathlib import Path
 
 import numpy as np
@@ -15,7 +16,12 @@ import numpy as np
 from ..logic.computer import (
     heuristic_pass_cards as heuristic_pass, heuristic_play_cards as heuristic_play,
 )
-from ..logic.rl_policy import DEFAULT_WEIGHTS_PATH, load_weights_file
+from ..logic.features import encode_play_obs
+from ..logic.game import DECK, card_suit, components, strength
+from ..logic.rl_policy import (
+    DEFAULT_WEIGHTS_PATH, LightweightRLPolicy, _avoid_last_seat_self_feed,
+    load_weights_file, select_play_with_pimc,
+)
 from .env import TwoHeartEnv
 from .eval import make_fixed_deals
 from .worker import _sample_pass_np, _sample_play_np
@@ -24,41 +30,62 @@ from .worker import _sample_pass_np, _sample_play_np
 ANCHOR_NAME = 'heuristic'
 ANCHOR_ELO = 1000.0
 ELO_SCALE = 400.0 / math.log(10.0)
+AUDIT_METRICS = (
+    'self_feed_tricks', 'self_feed_points', 'last_seat_avoidable_takes', 'last_seat_avoidable_points',
+    'last_seat_optional_self_feed_points', 'void_throw_penalty_points', 'queen_pair_lead_self_feed_points',
+)
 
 
 @dataclass
 class AgentSpec:
     name: str
-    kind: str  # 'heuristic' | 'random' | 'rl'
+    kind: str  # 'heuristic' | 'random' | 'rl' | 'rl_pimc' | 'rl_policy'
     weights: dict[str, np.ndarray] | None = None
     path: str | None = None
 
 
 def load_agent_spec(spec_str: str) -> AgentSpec:
-    """Parse agent spec: 'heuristic', 'random', 'name=path/to/weights.thw', or 'path/to/weights.thw'."""
+    """Parse named or unnamed weights with optional :pimc or :policy mode."""
     if spec_str == 'heuristic':
         return AgentSpec(name='heuristic', kind='heuristic')
     if spec_str == 'random':
         return AgentSpec(name='random', kind='random')
-    if '=' in spec_str:
-        name, path_str = spec_str.split('=', 1)
+    label_and_path = spec_str
+    kind = 'rl'
+    mode = ''
+    for suffix in ('pimc', 'policy'):
+        if spec_str.endswith(f':{suffix}'):
+            mode = f'_{suffix}'
+            kind += mode
+            label_and_path = spec_str.removesuffix(f':{suffix}')
+            break
+    if '=' in label_and_path:
+        name, path_str = label_and_path.split('=', 1)
     else:
-        path_str = spec_str
-        name = Path(path_str).stem
+        path_str = label_and_path
+        name = Path(path_str).stem + mode
     w, _ = load_weights_file(path_str)
-    return AgentSpec(name=name, kind='rl', weights=w, path=str(Path(path_str)))
+    if kind == 'rl_pimc' and 'play.v_head.weight' not in w:
+        raise ValueError(f'PIMC needs a value head, which is missing from {path_str}')
+    return AgentSpec(name=name, kind=kind, weights=w, path=str(Path(path_str)))
 
 
-def _play_elo_batch(args: tuple) -> list[dict]:
+def _play_elo_batch(args: tuple, audit: bool = False) -> list[dict]:
     """Worker: play a list of (deal_id, seat_count, hands, pass_offset, seat_agent_names) games."""
     agent_map, tasks, seed = args
     py_rng = py_random.Random(seed)
     np_rng = np.random.default_rng(seed)
+    policies = {name: LightweightRLPolicy(spec['path']) for name, spec in agent_map.items() if spec['kind'] == 'rl_policy'}
 
     outcomes: list[dict] = []
     for deal_id, seat_count, hands, pass_offset, seat_names in tasks:
         env = TwoHeartEnv(seat_count=seat_count, rng=py_rng)
         env.reset(seat_count=seat_count, hands=hands, pass_offset=pass_offset)
+        if audit:
+            audited_seat = next(i for i, name in enumerate(seat_names) if name != ANCHOR_NAME)
+            mistakes = dict.fromkeys(AUDIT_METRICS, 0)
+            audited_void_throw = False
+            audited_queen_pair = False
 
         for seat in range(seat_count):
             spec = agent_map[seat_names[seat]]
@@ -94,11 +121,72 @@ def _play_elo_batch(args: tuple) -> list[dict]:
             elif spec['kind'] == 'random':
                 _, _, _, cands, _ = env.get_play_state()
                 cards = py_rng.choice(cands)
+            elif spec['kind'] == 'rl_policy':
+                cards = policies[seat_names[seat]].select_play(
+                    hand=env.hands[seat], plays=env.plays,
+                    first=env.trick_number == 1, hearts_broken=env.hearts_broken,
+                    seat=seat, seat_count=seat_count, tricks=env.tricks, round_scores=env.scores,
+                    pass_offset=env.pass_offset, passed_cards=env.pass_selected[seat], received_cards=env.received[seat],
+                )
+                if audit and len(env.plays) == seat_count - 1:
+                    _, _, _, cands, _ = env.get_play_state()
+            elif spec['kind'] == 'rl_pimc':
+                _, obs, _, cands, act_feats = env.get_play_state()
+                if len(cands) == 1:
+                    cards = cands[0]
+                else:
+                    _, unseen_by_suit, _ = encode_play_obs(
+                        seat=seat, hand=env.hands[seat], plays=env.plays,
+                        played_by_seat=env.played_by_seat, void_by_seat=env.void_by_seat,
+                        round_scores=env.scores, hearts_broken=env.hearts_broken,
+                        pass_offset=env.pass_offset, passed_cards=env.pass_selected[seat],
+                        received_cards=env.received[seat], seat_count=seat_count,
+                    )
+                    cards = select_play_with_pimc(
+                        w=spec['weights'], obs=obs, act_feats=act_feats, cands=cands,
+                        hand=env.hands[seat], plays=env.plays,
+                        played_by_seat=env.played_by_seat, void_by_seat=env.void_by_seat,
+                        scores=env.scores, hearts_broken=env.hearts_broken,
+                        seat=seat, seat_count=seat_count, pass_offset=env.pass_offset,
+                        passed_cards=env.pass_selected[seat], received_cards=env.received[seat],
+                        unseen_by_suit=unseen_by_suit, use_np=True,
+                    )
             else:
                 _, obs, _, cands, act_feats = env.get_play_state()
                 idx, _ = _sample_play_np(spec['weights'], obs, act_feats, np_rng, greedy=True)
                 cards = cands[idx]
+            last = audit and len(env.plays) == seat_count - 1
+            if audit and not env.plays:
+                suit = card_suit(cards[0])
+                audited_void_throw = seat == audited_seat and len(components(cards)) > 1 and not any(
+                    card_suit(c) == suit for other, hand in enumerate(env.hands) if other != seat for c in hand
+                )
+                audited_queen_pair = seat == audited_seat and len(cards) == 2 and all(DECK[c].score == 13 for c in cards)
+            if last and seat == audited_seat:
+                lower_cost = _avoid_last_seat_self_feed(cards, cands, env.plays, env.scores, seat)
+                mistakes['last_seat_optional_self_feed_points'] += (
+                    sum(DECK[c].score for c in cards) - sum(DECK[c].score for c in lower_cost)
+                )
             env.step_play(cards)
+            if last and env.turn == audited_seat:
+                finished = env.tricks[-1]
+                own_cards = next(play['cards'] for play in finished if play['seat'] == audited_seat)
+                own_points = sum(DECK[c].score for c in own_cards)
+                points = sum(DECK[c].score for play in finished for c in play['cards'])
+                if audited_void_throw:
+                    mistakes['void_throw_penalty_points'] += points
+                if audited_queen_pair:
+                    mistakes['queen_pair_lead_self_feed_points'] += own_points
+                if own_points:
+                    mistakes['self_feed_tricks'] += 1
+                    mistakes['self_feed_points'] += own_points
+                if seat == audited_seat and len(cands) > 1:
+                    lead = finished[0]['cards']
+                    suit = card_suit(lead[0])
+                    current_high = max(strength(play['cards'], suit, lead) for play in finished[:-1])
+                    if points and any(strength(cand, suit, lead) < current_high for cand in cands):
+                        mistakes['last_seat_avoidable_takes'] += 1
+                        mistakes['last_seat_avoidable_points'] += points
 
         outcomes.append({
             'deal_id': deal_id,
@@ -108,7 +196,43 @@ def _play_elo_batch(args: tuple) -> list[dict]:
             'throws_att': list(env.throws_attempted),
             'throws_ok': list(env.throws_succeeded),
         })
+        if audit:
+            outcomes[-1]['mistakes'] = dict.fromkeys(AUDIT_METRICS, 0) if env.shooter == audited_seat else mistakes
+            outcomes[-1]['audited_score'] = env.added[audited_seat]
+            outcomes[-1]['audited_moon'] = env.shooter == audited_seat
     return outcomes
+
+
+def run_mistake_audit(
+    agents: list[AgentSpec], *, seat_counts: tuple[int, ...], deals_per_size: int, seed: int, workers: int,
+) -> dict:
+    """Audit each RL agent against heuristic opponents on the same deals and seats."""
+    if not agents or any(agent.kind not in ('rl', 'rl_pimc', 'rl_policy') or agent.name == ANCHOR_NAME for agent in agents):
+        raise ValueError('The audit requires RL agents with names other than heuristic.')
+    held_out = {sc: make_fixed_deals(sc, deals_per_size, seed=seed) for sc in seat_counts}
+    rows = []
+    with ProcessPoolExecutor(max_workers=workers) as executor:
+        for agent in agents:
+            tasks = []
+            for sc, deals in held_out.items():
+                for deal_id, (hands, offset) in enumerate(deals):
+                    for seat in range(sc):
+                        names = tuple(agent.name if i == seat else ANCHOR_NAME for i in range(sc))
+                        tasks.append((deal_id, sc, hands, offset, names))
+            agent_map = {
+                ANCHOR_NAME: {'kind': 'heuristic', 'weights': None},
+                agent.name: {'kind': agent.kind, 'weights': agent.weights, 'path': agent.path},
+            }
+            batches = [(agent_map, tasks[i::workers], seed + i) for i in range(min(workers, len(tasks)))]
+            results = [out for batch in executor.map(_play_elo_batch, batches, repeat(True)) for out in batch]
+            rows.append({
+                'name': agent.name,
+                'games': len(results),
+                'moons': sum(out['audited_moon'] for out in results),
+                'avg_added_score': round(sum(out['audited_score'] for out in results) / len(results), 3),
+                **{key: sum(out['mistakes'][key] for out in results) for key in AUDIT_METRICS},
+            })
+    return {'seed': seed, 'seat_counts': seat_counts, 'deals_per_size': deals_per_size, 'agents': rows}
 
 
 def fit_bradley_terry_elo(
@@ -272,7 +396,7 @@ def run_elo_tournament(
     default_deals = {3: 45, 4: 36, 5: 30, 6: 26, 7: 22}
     counts = deals_per_seat or {sc: default_deals.get(sc, 24) for sc in seat_counts}
     names = [a.name for a in agents]
-    agent_map = {a.name: {'kind': a.kind, 'weights': a.weights} for a in agents}
+    agent_map = {a.name: {'kind': a.kind, 'weights': a.weights, 'path': a.path} for a in agents}
     tasks = _build_tournament_schedule(names, seat_counts, counts, seed=seed)
 
     own_exec = executor is None
@@ -366,12 +490,13 @@ def main() -> None:
         '--agents',
         nargs='+',
         default=['heuristic', 'random', f'current={DEFAULT_WEIGHTS_PATH}'],
-        help="Agent specs: 'heuristic', 'random', 'name=path.thw', or 'path.thw'.",
+        help="Agent specs: 'heuristic', 'random', 'name=path.thw' with optional ':pimc' or ':policy'.",
     )
     p.add_argument('--seats', type=str, default='3,4,5,6,7')
     p.add_argument('--scale', type=float, default=1.0, help='Deal count multiplier.')
     p.add_argument('--seed', type=int, default=7777)
     p.add_argument('--workers', type=int, default=min(10, os.cpu_count() or 4))
+    p.add_argument('--audit-deals', type=int, default=0, help='Run a mistake audit with this many deals per table size.')
     p.add_argument('--out', type=str, default='checkpoints/elo_leaderboard.json')
     args = p.parse_args()
 
@@ -379,8 +504,21 @@ def main() -> None:
     base_deals = {3: 45, 4: 36, 5: 30, 6: 26, 7: 22}
     deals = {sc: max(2, int(round(base_deals[sc] * args.scale))) for sc in seat_counts}
     agents = [load_agent_spec(spec) for spec in args.agents]
+    if len({agent.name for agent in agents}) != len(agents):
+        p.error('Agent names must be unique.')
+    if args.audit_deals < 0:
+        p.error('--audit-deals cannot be negative.')
 
     t0 = time.monotonic()
+    if args.audit_deals:
+        report = run_mistake_audit(
+            agents, seat_counts=seat_counts, deals_per_size=args.audit_deals, seed=args.seed, workers=args.workers,
+        )
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(report, indent=2), encoding='utf-8')
+        print(json.dumps(report, indent=2))
+        return
     report = run_elo_tournament(
         agents, seat_counts=seat_counts, deals_per_seat=deals,
         seed=args.seed, workers=args.workers,

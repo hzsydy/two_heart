@@ -126,7 +126,8 @@ def lead_candidates(
     has_non_heart = any(by_suit[s] for s in ('s', 'c', 'd'))
     allowed_suits = ('s', 'c', 'd') if (not hearts_broken and has_non_heart) else SUITS
 
-    candidates: list[list[int]] = []
+    singles_and_pairs: list[list[int]] = []
+    tractors: list[list[int]] = []
     throws: list[tuple[float, int, list[int]]] = []
 
     for suit in allowed_suits:
@@ -138,21 +139,21 @@ def lead_candidates(
 
         # 1. Every distinct single
         for r in sorted_ranks:
-            candidates.append([groups[r][0]])
+            singles_and_pairs.append([groups[r][0]])
 
         # 2. Every distinct pair
         for r in sorted_ranks:
             if len(groups[r]) == 2:
-                candidates.append(list(groups[r]))
+                singles_and_pairs.append(list(groups[r]))
 
-        # 3. Tractors (full runs + length-2 sub-runs for long tractors)
-        runs = pair_runs(groups)
-        for run in runs:
-            if len(run) >= 2:
-                candidates.append([c for r in run for c in groups[r]])
-                if len(run) >= 3:
-                    candidates.append([c for r in run[:2] for c in groups[r]])
-                    candidates.append([c for r in run[-2:] for c in groups[r]])
+        # 3. Keep the full tractor and the highest two-pair subrun.
+        for run in pair_runs(groups):
+            if len(run) < 2:
+                continue
+            run_cards = [c for r in run for c in groups[r]]
+            tractors.append(run_cards)
+            if len(run) > 2:
+                tractors.append(run_cards[-4:])
 
         # 4. Throws (甩牌) - strictly filter out guaranteed-fail throws (risk >= 1.0)!
         parts = components(suited)
@@ -197,9 +198,9 @@ def lead_candidates(
                     throws.append((full_risk, -len(suited), list(suited)))
 
     throws.sort(key=lambda item: (item[0], item[1]))
-    safe_throws = [cards for risk, _, cards in throws if risk == 0.0][:6]
-    selected_throws = [cards for _, _, cards in throws[:10]]
-    ordered = safe_throws + candidates + selected_throws
+    safe_throws = _dedup_candidates([cards for risk, _, cards in throws if risk == 0.0], 6)
+    selected_throws = _dedup_candidates([cards for _, _, cards in throws], 10)
+    ordered = singles_and_pairs + safe_throws + tractors + selected_throws
     return _dedup_candidates(ordered, max_candidates)
 
 
@@ -329,6 +330,7 @@ def _follow_short_candidates(
     suit: str,
     discard_n: int,
     max_candidates: int,
+    plays: list[dict],
 ) -> list[list[int]]:
     if discard_n <= 0:
         return [sorted_hand(suited)]
@@ -344,6 +346,9 @@ def _follow_short_candidates(
                 seen_t.add(t)
                 out.append(sorted_hand(suited + [c]))
         return out[:max_candidates]
+
+    if comb(len(off), discard_n) <= max_candidates:
+        return _dedup_candidates([suited + list(picked) for picked in combinations(off, discard_n)], max_candidates)
 
     type_counts: dict[int, int] = {}
     suit_counts: dict[str, int] = {s: 0 for s in SUITS}
@@ -365,6 +370,9 @@ def _follow_short_candidates(
 
     add_by_key(lambda c: (joker_guard(c), -CARD_SCORE_ARR[c], -CARD_RANK_ARR[c]))
     add_by_key(lambda c: (joker_guard(c), -CARD_SCORE_ARR[c], type_counts[CARD_TO_TYPE[c]], -CARD_RANK_ARR[c]))
+    # Zero-point high-rank discards (shed dangerous Aces/Kings without feeding points onto self!)
+    add_by_key(lambda c: (joker_guard(c), CARD_SCORE_ARR[c], -CARD_RANK_ARR[c]))
+    add_by_key(lambda c: (joker_guard(c), 1 if CARD_SCORE_ARR[c] > 0 else 0, type_counts[CARD_TO_TYPE[c]], -CARD_RANK_ARR[c]))
     add_by_key(lambda c: (joker_guard(c), -CARD_RANK_ARR[c], -CARD_SCORE_ARR[c]))
     add_by_key(lambda c: (joker_guard(c), type_counts[CARD_TO_TYPE[c]], -CARD_RANK_ARR[c], -CARD_SCORE_ARR[c]))
     add_by_key(lambda c: (joker_guard(c), 0 if (card_suit(c) == 'h' and not CARD_JOKER_ARR[c]) else 1, -CARD_RANK_ARR[c]))
@@ -382,6 +390,13 @@ def _follow_short_candidates(
             -CARD_SCORE_ARR[c],
             -CARD_RANK_ARR[c],
         ))
+        # Zero-point void creation (void target suit without feeding points onto self)
+        add_by_key(lambda c, t=target: (
+            joker_guard(c),
+            1 if CARD_SCORE_ARR[c] > 0 else 0,
+            0 if card_suit(c) == t else 1,
+            -CARD_RANK_ARR[c],
+        ))
         add_by_key(lambda c, t=target: (
             joker_guard(c),
             0 if (card_suit(c) == t or CARD_SCORE_ARR[c] == 13) else 1,
@@ -389,10 +404,27 @@ def _follow_short_candidates(
             -CARD_RANK_ARR[c],
         ))
 
-    if non_heart_lead and any(CARD_JOKER_ARR[c] for c in off):
-        add_by_key(lambda c: (0 if CARD_JOKER_ARR[c] else 1, CARD_RANK_ARR[c], CARD_SCORE_ARR[c]))
-        add_by_key(lambda c: (0 if CARD_JOKER_ARR[c] else 1, -CARD_RANK_ARR[c], -CARD_SCORE_ARR[c]))
-        add_by_key(lambda c: (0 if CARD_JOKER_ARR[c] == 1 else (1 if CARD_JOKER_ARR[c] == 2 else 2), -CARD_RANK_ARR[c]))
+    jokers = [c for c in off if joker_guard(c)]
+    if jokers:
+        # Prefer 0-point companions when taking with a joker so we don't self-feed hearts
+        add_by_key(lambda c: (0 if CARD_JOKER_ARR[c] else 1, CARD_SCORE_ARR[c], CARD_RANK_ARR[c]))
+        add_by_key(lambda c: (0 if CARD_JOKER_ARR[c] else 1, CARD_SCORE_ARR[c], -CARD_RANK_ARR[c]))
+        add_by_key(lambda c: (0 if CARD_JOKER_ARR[c] == 1 else (1 if CARD_JOKER_ARR[c] == 2 else 2), CARD_SCORE_ARR[c], -CARD_RANK_ARR[c]))
+
+        non_jokers = [c for c in off if not CARD_JOKER_ARR[c]]
+        companions = discard_n - 1
+        if len(non_jokers) >= companions:
+            low_points = sorted(non_jokers, key=lambda c: (CARD_SCORE_ARR[c], -CARD_RANK_ARR[c]))[:companions]
+            lead = plays[0]['cards']
+            current_high = max(strength(play['cards'], suit, lead) for play in plays)
+            for kind in (1, 2):
+                joker = next((c for c in jokers if CARD_JOKER_ARR[c] == kind), None)
+                if joker is None:
+                    continue
+                candidates.append(suited + [joker] + low_points)
+                if current_high[0] == 2 and CARD_RANK_ARR[joker] < current_high[3]:
+                    high_points = sorted(non_jokers, key=lambda c: (-CARD_SCORE_ARR[c], -CARD_RANK_ARR[c]))[:companions]
+                    candidates.append(suited + [joker] + high_points)
 
     add_by_key(lambda c: (joker_guard(c), suit_counts[card_suit(c)], -CARD_SCORE_ARR[c], -CARD_RANK_ARR[c]))
 
@@ -426,7 +458,7 @@ def follow_candidates(
         return _follow_suited_candidates(suited, lead, suit, current_high, max_candidates)
 
     off = [c for c in hand if card_suit(c) != suit]
-    return _follow_short_candidates(suited, off, suit, count - len(suited), max_candidates)
+    return _follow_short_candidates(suited, off, suit, count - len(suited), max_candidates, plays)
 
 
 def play_candidates(

@@ -34,7 +34,8 @@ PASS_OBS_DIM = CARD_TYPE_COUNT * 3 + 19                              # 181
 PASS_CRITIC_DIM = PASS_OBS_DIM + MAX_OPPS * CARD_TYPE_COUNT + CARD_TYPE_COUNT  # 559
 
 PLAY_OBS_DIM = CARD_TYPE_COUNT * 8 + MAX_OPPS * 10 + 42              # 534
-PLAY_ACT_DIM = CARD_TYPE_COUNT + 30                                  # 84
+PLAY_ACT_DIM_V2 = CARD_TYPE_COUNT + 30                               # 84 (legacy THW2)
+PLAY_ACT_DIM = CARD_TYPE_COUNT + 36                                  # 90 (v3 tactical interactions)
 PLAY_CRITIC_DIM = PLAY_OBS_DIM + MAX_OPPS * (CARD_TYPE_COUNT + 4)    # 882
 
 
@@ -349,7 +350,7 @@ def encode_action_features(
     opp_void_count: dict[str, int],
     seat_count: int = 3,
 ) -> list[list[float]]:
-    """Encode every candidate play into an 84-dim tactical + card feature vector."""
+    """Encode every candidate play into a 90-dim tactical + card feature vector."""
     is_lead = not plays
     hand_suit_counts = [0, 0, 0, 0]
     hand_type_counts = [0] * CARD_TYPE_COUNT
@@ -367,20 +368,49 @@ def encode_action_features(
                     for r in run:
                         tractor_types.add(CARD_TO_TYPE[groups[r][0]])
 
+    remaining_behind = max(0, seat_count - 1 - len(plays))
     if is_lead:
         led_suit = None
         lead_cards = None
         current_high: tuple[int, tuple[int, ...], int, int] = (0, (), 0, 0)
+        trick_pts = 0
     else:
         lead_cards = plays[0]['cards']
         led_suit = card_suit(lead_cards[0])
         current_high = max(strength(play['cards'], led_suit, lead_cards) for play in plays)
+        trick_pts = sum(CARD_SCORE_ARR[c] for play in plays for c in play['cards'])
+
+    # Precompute strengths so we know if a legal ducking option exists among candidates
+    cand_strengths: list[tuple[int, tuple[int, ...], int, int]] = []
+    any_duck = False
+    for cand in candidates:
+        n_c = len(cand)
+        a_suit = card_suit(cand[0]) if is_lead else led_suit
+        a_suit_idx = SUIT_TO_INDEX[a_suit]
+        if n_c == 1:
+            c0 = cand[0]
+            if a_suit_idx != 1 and CARD_JOKER_ARR[c0]:
+                st_c = (2, (), 0, CARD_RANK_ARR[c0])
+            elif CARD_SUIT_IDX[c0] == a_suit_idx:
+                st_c = (1, (0,), -1, CARD_RANK_ARR[c0])
+            else:
+                st_c = (0, (), 0, 0)
+        else:
+            st_c = strength(list(cand), a_suit, None if is_lead else lead_cards)
+        cand_strengths.append(st_c)
+        if not is_lead and st_c < current_high:
+            any_duck = True
+
+    unseen_hearts = unseen_by_suit.get('h', [])
+    unseen_big_jokers = sum(1 for c in unseen_hearts if CARD_JOKER_ARR[c] == 2)
+    unseen_any_jokers = sum(1 for c in unseen_hearts if CARD_JOKER_ARR[c])
 
     encoded: list[list[float]] = []
-    for cand in candidates:
+    for cand, st in zip(candidates, cand_strengths):
         c_counts = _count_vec(cand)
         n = len(cand)
         pts = 0
+        off_pts = 0
         has_sq = 0.0
         hearts_n = 0
         has_sj = 0.0
@@ -390,9 +420,14 @@ def encode_action_features(
         sum_r = 0
         cand_suit_counts = [0, 0, 0, 0]
 
+        act_suit = card_suit(cand[0]) if is_lead else led_suit
+        act_suit_idx = SUIT_TO_INDEX[act_suit]
+
         for c in cand:
             sc = CARD_SCORE_ARR[c]
             pts += sc
+            if CARD_SUIT_IDX[c] != act_suit_idx:
+                off_pts += sc
             if sc == 13:
                 has_sq = 1.0
             elif sc == 1:
@@ -410,22 +445,9 @@ def encode_action_features(
             sum_r += r
             cand_suit_counts[CARD_SUIT_IDX[c]] += 1
 
-        act_suit = card_suit(cand[0]) if is_lead else led_suit
-        act_suit_idx = SUIT_TO_INDEX[act_suit]
         match_cnt = cand_suit_counts[act_suit_idx]
         match_frac = match_cnt / n
         has_discard = 1.0 if match_cnt < n else 0.0
-
-        if n == 1:
-            c0 = cand[0]
-            if act_suit_idx != 1 and CARD_JOKER_ARR[c0]:
-                st = (2, (), 0, CARD_RANK_ARR[c0])
-            elif CARD_SUIT_IDX[c0] == act_suit_idx:
-                st = (1, (0,), -1, CARD_RANK_ARR[c0])
-            else:
-                st = (0, (), 0, 0)
-        else:
-            st = strength(list(cand), act_suit, None if is_lead else lead_cards)
 
         st_cat_oh = [0.0, 0.0, 0.0, 0.0]
         st_is_joker = 0.0
@@ -441,10 +463,12 @@ def encode_action_features(
 
         safe_throw = 0.0
         forced_rank_on_fail = 0.0
+        unseen_s = unseen_by_suit.get(act_suit, [])
+        opp_can = max(0, (seat_count - 1) - opp_void_count.get(act_suit, 0))
+        eff_behind = min(remaining_behind, opp_can)
+
         if is_lead:
             beats = 0.0
-            opp_can = max(0, (seat_count - 1) - opp_void_count.get(act_suit, 0))
-            unseen_s = unseen_by_suit.get(act_suit, [])
             if n == 1 or (n == 2 and min_r == max_r):
                 is_throw = 0.0
                 fail_prob = 0.0
@@ -467,6 +491,40 @@ def encode_action_features(
             is_throw = 0.0
             fail_prob = 0.0
             safe_lead = 0.0
+
+        # Analytical trick-win probability estimate for this candidate
+        if not is_lead and beats == 0.0:
+            win_prob = 0.0
+        elif remaining_behind == 0:
+            win_prob = 1.0
+        elif st[0] == 2:
+            # Discarded Joker on non-heart lead wins unless a later opponent discards >= joker
+            if st[3] == 16:
+                win_prob = 1.0 if unseen_big_jokers == 0 else 0.90
+            else:
+                win_prob = 1.0 if unseen_any_jokers == 0 else 0.85
+        elif not unseen_s or eff_behind == 0:
+            win_prob = 1.0
+        else:
+            if st[2] == -1:
+                higher_cnt = sum(1 for c in unseen_s if CARD_RANK_ARR[c] >= st[3])
+                frac_hi = higher_cnt / float(len(unseen_s))
+                base_win = (1.0 - frac_hi) ** max(1, eff_behind)
+                # On multi-card pair/tractor leads, an unmatched single beats matched pairs
+                if not is_lead and len(lead_cards) > 1 and st[1] == (0,) and any(x != 0 for x in strength(lead_cards, act_suit, lead_cards)[1]):
+                    win_prob = 0.5 + 0.5 * base_win
+                else:
+                    win_prob = base_win
+            else:
+                # Matched pair/tractor: any opponent with singles beats it
+                win_prob = 0.10 if len(unseen_s) >= n else 0.60
+
+        exp_eat_total = win_prob * (trick_pts + pts) / 52.0
+        exp_self_feed = win_prob * pts / 52.0
+        exp_safe_dump = (1.0 - win_prob) * pts / 52.0
+        guaranteed_eat = (1.0 if (not is_lead and remaining_behind == 0 and beats > 0.0) else 0.0) * (trick_pts + pts) / 52.0
+        wins_when_duck = 1.0 if (not is_lead and any_duck and beats > 0.0) else 0.0
+        off_pts_on_win = win_prob * off_pts / 52.0
 
         creates_void = 0.0
         for s_i in range(4):
@@ -511,8 +569,15 @@ def encode_action_features(
             max_r / 16.0,
             (sum_r / n) / 16.0,
             *suit_oh,
+            # v3 explicit tactical interaction features (dims 84..89)
+            win_prob,
+            exp_eat_total,
+            exp_self_feed,
+            exp_safe_dump,
+            guaranteed_eat,
+            wins_when_duck if off_pts == 0 else max(wins_when_duck, off_pts_on_win),
         ]
-        # 54 + 30 = 84 = PLAY_ACT_DIM
+        # 54 + 36 = 90 = PLAY_ACT_DIM
         encoded.append(_norm_counts(c_counts) + extra)
 
     return encoded
