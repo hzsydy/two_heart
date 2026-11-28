@@ -174,7 +174,7 @@ def encode_play_obs(
         lead_has_tractor = 1.0 if any(p.kind == 'tractor' for p in l_parts) else 0.0
         lead_is_throw = 1.0 if len(l_parts) > 1 else 0.0
 
-        best_key = (-1, -1, -1, -1)
+        best_key: tuple[int, tuple[int, ...], int, int, int] = (-1, (), 0, 0, -1)
         best_play_cards: Sequence[int] = ()
         for idx, play in enumerate(plays):
             p_seat = play['seat']
@@ -184,7 +184,7 @@ def encode_play_obs(
                 seen_ids.add(c)
                 trick_all[CARD_TO_TYPE[c]] += 1
                 trick_pts += CARD_SCORE_ARR[c]
-            st = strength(p_cards, led_suit)
+            st = strength(p_cards, led_suit, lead_cards)
             key = (*st, idx)
             if key > best_key:
                 best_key = key
@@ -199,10 +199,11 @@ def encode_play_obs(
             win_cat_oh[3] = 1.0
             win_is_joker = 1.0
         elif best_key[0] == 1:
-            win_cat_oh[1 + best_key[1]] = 1.0
+            kind_idx = 2 if best_key[2] == -1 else (1 if best_key[2] == -2 else 0)
+            win_cat_oh[1 + kind_idx] = 1.0
         else:
             win_cat_oh[0] = 1.0
-        win_high = best_key[2] / 16.0
+        win_high = best_key[3] / 16.0
     else:
         led_suit_oh[0] = 1.0
 
@@ -368,10 +369,12 @@ def encode_action_features(
 
     if is_lead:
         led_suit = None
-        current_high = (0, 0, 0)
+        lead_cards = None
+        current_high: tuple[int, tuple[int, ...], int, int] = (0, (), 0, 0)
     else:
-        led_suit = card_suit(plays[0]['cards'][0])
-        current_high = max(strength(play['cards'], led_suit) for play in plays)
+        lead_cards = plays[0]['cards']
+        led_suit = card_suit(lead_cards[0])
+        current_high = max(strength(play['cards'], led_suit, lead_cards) for play in plays)
 
     encoded: list[list[float]] = []
     for cand in candidates:
@@ -416,13 +419,13 @@ def encode_action_features(
         if n == 1:
             c0 = cand[0]
             if act_suit_idx != 1 and CARD_JOKER_ARR[c0]:
-                st = (2, 0, CARD_RANK_ARR[c0])
+                st = (2, (), 0, CARD_RANK_ARR[c0])
             elif CARD_SUIT_IDX[c0] == act_suit_idx:
-                st = (1, 2, CARD_RANK_ARR[c0])
+                st = (1, (0,), -1, CARD_RANK_ARR[c0])
             else:
-                st = (0, 0, 0)
+                st = (0, (), 0, 0)
         else:
-            st = strength(list(cand), act_suit)
+            st = strength(list(cand), act_suit, None if is_lead else lead_cards)
 
         st_cat_oh = [0.0, 0.0, 0.0, 0.0]
         st_is_joker = 0.0
@@ -430,10 +433,11 @@ def encode_action_features(
             st_cat_oh[3] = 1.0
             st_is_joker = 1.0
         elif st[0] == 1:
-            st_cat_oh[1 + st[1]] = 1.0
+            kind_idx = 2 if st[2] == -1 else (1 if st[2] == -2 else 0)
+            st_cat_oh[1 + kind_idx] = 1.0
         else:
             st_cat_oh[0] = 1.0
-        st_high = st[2] / 16.0
+        st_high = st[3] / 16.0
 
         safe_throw = 0.0
         forced_rank_on_fail = 0.0

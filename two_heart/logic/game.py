@@ -205,17 +205,77 @@ def validate_lead(
         raise RuleError('unbrokenHearts', '红心未破，手里还有其他花色时不能领出红心。')
 
 
-def strength(cards: list[int], suit: str) -> tuple[int, int, int]:
+def _matched_component(
+    groups: dict[int, list[int]], shape: tuple[int, ...],
+) -> tuple[int, int]:
+    """Return the minimum possible biggest-component (kind_order, high) for a matched shape.
+
+    kind_order uses negative card count so single (-1) > pair (-2) > 2-tractor (-4) > ...
+    """
+    tractor_lengths = tuple(length for length in shape[:-1] if length >= 2)
+    pair_slots = shape[-1]
+    singletons = [rank for rank, group in groups.items() if len(group) == 1]
+    runs = tuple(tuple(run) for run in pair_runs(groups))
+
+    if not tractor_lengths:
+        pair_ranks = sorted(rank for run in runs for rank in run)
+        unmatched = pair_ranks[:len(pair_ranks) - pair_slots]
+        leftover = singletons + unmatched
+        if leftover:
+            return (-1, max(leftover))
+        return (-2, pair_ranks[-1])
+
+    bottom = (-10**9, 0)
+
+    @lru_cache(maxsize=None)
+    def place(
+        index: int, remaining: tuple[tuple[int, ...], ...],
+    ) -> tuple[int, int] | None:
+        if index == len(tractor_lengths):
+            rem_ranks = sorted(rank for run in remaining for rank in run)
+            unmatched = rem_ranks[:len(rem_ranks) - pair_slots]
+            leftover = singletons + unmatched
+            if leftover:
+                return (-1, max(leftover))
+            if pair_slots:
+                return (-2, rem_ranks[-1])
+            return bottom
+
+        length = tractor_lengths[index]
+        best: tuple[int, int] | None = None
+        for i, run in enumerate(remaining):
+            if len(run) < length:
+                continue
+            high = run[-1]
+            left = run[:-length]
+            next_runs = remaining[:i] + ((left,) if left else ()) + remaining[i + 1:]
+            sub = place(index + 1, next_runs)
+            if sub is None:
+                continue
+            candidate = max((-2 * length, high), sub)
+            if best is None or candidate < best:
+                best = candidate
+        return best
+
+    result = place(0, runs)
+    assert result is not None
+    return result
+
+
+def strength(
+    cards: list[int], suit: str, lead: list[int] | None = None,
+) -> tuple[int, tuple[int, ...], int, int]:
     if suit != 'h':
         jokers = [card_rank(card) for card in cards if DECK[card].is_joker]
         if jokers:
-            return (2, 0, max(jokers))
+            return (2, (), 0, max(jokers))
     suited = [card for card in cards if card_suit(card) == suit]
-    order = {'tractor': 0, 'pair': 1, 'single': 2}
-    return max(
-        ((1, order[part.kind], part.high) for part in components(suited)),
-        default=(0, 0, 0),
-    )
+    if not suited:
+        return (0, (), 0, 0)
+    lead_cards = suited if lead is None else lead
+    shape, _ = follow_pattern(suited, components(lead_cards), len(lead_cards))
+    kind_order, high = _matched_component(rank_groups(suited), shape)
+    return (1, tuple(-x for x in shape), kind_order, high)
 
 
 def follow_suggestions(hand: list[int], plays: list[dict]) -> list[list[int]]:
@@ -246,13 +306,13 @@ def follow_suggestions(hand: list[int], plays: list[dict]) -> list[list[int]]:
             for singles in combinations(other_ranks, count - 2 * pair_count):
                 cards = pair_cards + [groups[rank][0] for rank in singles]
                 single_order = singles[::-1] if order_by_singles else ()
-                options.append((single_order, strength(cards, suit), cards))
+                options.append((single_order, strength(cards, suit, lead), cards))
 
     options.sort()
     highest = options[-1]
     if len(options) == 1:
         return [highest[2]]
-    current_high = max(strength(play['cards'], suit) for play in plays)
+    current_high = max(strength(play['cards'], suit, lead) for play in plays)
     first = options[0] if order_by_singles else next(
         (option for option in reversed(options) if option[1] < current_high), options[0],
     )
@@ -260,8 +320,9 @@ def follow_suggestions(hand: list[int], plays: list[dict]) -> list[list[int]]:
 
 
 def trick_result(plays: list[dict]) -> tuple[int, int]:
-    suit = card_suit(plays[0]['cards'][0])
+    lead = plays[0]['cards']
+    suit = card_suit(lead[0])
     winner = max(
-        enumerate(plays), key=lambda item: (strength(item[1]['cards'], suit), item[0]),
+        enumerate(plays), key=lambda item: (strength(item[1]['cards'], suit, lead), item[0]),
     )[1]['seat']
     return winner, sum(DECK[card].score for play in plays for card in play['cards'])

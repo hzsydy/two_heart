@@ -62,9 +62,9 @@ Motivated by [Tractor](https://www.pagat.com/kt5/tractor.html), a popular 2-deck
 
 > 例子：如果场上并没有出过♠5，Alice甩♠2334466时Bob展示了♠55，则Alice必须收回自己的所有component，并且强制打这里最大的一张牌（这个例子里是♠6）
 
-和只有一个成分时相同，比较大小的时候依然比较每个人手里最大的牌。
+和只有一个成分时相同，比较大小的时候先比较跟上首家拖拉机/对子的程度（跟上越多越小；首家未出对子时，跟出的对子按单张算），跟牌结构相同时再比较每个人手里最大的成分。
 
-> 例子：Alice甩♠334466。Bob出了♠QQ♥9876，Caterina出了♠7♦AKQJ9，David出了♠2799♦AK，Emilia出了♠JJ1010♥98（这是因为有拖拉机必须打拖拉机）。这一轮Bob最大的牌是♠QQ，Caterina是♠7，David是♠7，Emilia是♠JJ1010，因此David最大，得到32分。
+> 例子：Alice甩♠334466。Bob出了♠QQ♥9876，Caterina出了♠7♦AKQJ9，David出了♠2799♦AK，Emilia出了♠JJ1010♥98（这是因为有拖拉机必须打拖拉机）。这一轮Emilia跟出了拖拉机，Bob和David各跟出了一对（其中Bob无散牌、David带散牌♠7），Caterina没有跟出对子、最大单牌为♠7，因此Caterina最大，得到32分。
 
 ## Credits
 

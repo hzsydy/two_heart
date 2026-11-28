@@ -207,7 +207,7 @@ def _follow_suited_candidates(
     suited: list[int],
     lead: list[int],
     suit: str,
-    current_high: tuple[int, int, int],
+    current_high: tuple[int, tuple[int, ...], int, int],
     max_candidates: int,
 ) -> list[list[int]]:
     count = len(lead)
@@ -280,8 +280,8 @@ def _follow_suited_candidates(
             options.append(pair_cards + [groups[r][0] for r in rem_pts[:need_s]])
             rem_low_pts = sorted(rem, key=lambda r: (CARD_SCORE_ARR[groups[r][0]], r))
             options.append(pair_cards + [groups[r][0] for r in rem_low_pts[:need_s]])
-            if current_high[0] == 1 and current_high[1] == 2:
-                under = [r for r in rem if r < current_high[2]]
+            if current_high[0] == 1 and current_high[2] == -1:
+                under = [r for r in rem if r < current_high[3]]
                 if len(under) >= need_s:
                     options.append(pair_cards + [groups[r][0] for r in under[-need_s:]])
 
@@ -291,7 +291,7 @@ def _follow_suited_candidates(
 
     scored = []
     for opt in options:
-        st = strength(opt, suit)
+        st = strength(opt, suit, lead)
         pts = sum(CARD_SCORE_ARR[c] for c in opt)
         ranks_sum = sum(CARD_RANK_ARR[c] for c in opt)
         breaks = sum(1 for r, g in rank_groups(opt).items() if len(g) == 1 and len(groups[r]) == 2)
@@ -422,7 +422,7 @@ def follow_candidates(
         return out
 
     if len(suited) >= count:
-        current_high = max(strength(play['cards'], suit) for play in plays)
+        current_high = max(strength(play['cards'], suit, lead) for play in plays)
         return _follow_suited_candidates(suited, lead, suit, current_high, max_candidates)
 
     off = [c for c in hand if card_suit(c) != suit]

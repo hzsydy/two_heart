@@ -63,6 +63,97 @@ class RulesTests(unittest.TestCase):
         ]
         self.assertEqual(trick_result(plays), (3, 29))
 
+    def test_matching_a_lead_pair_is_smaller_than_having_no_pair(self):
+        # Lead has a pair/tractor: 4599s (1 pair) < 34s56d (0 pairs).
+        for lead in (cards('s', 2, 2, 3, 3), cards('s', 2, 2, 6, 6), cards('s', 2, 2, 7, 8)):
+            with self.subTest(lead=lead):
+                plays = [
+                    {'seat': 0, 'cards': lead},
+                    {'seat': 1, 'cards': cards('s', 4, 5, 9, 9)},
+                    {'seat': 2, 'cards': cards('s', 3, 4) + cards('d', 5, 6)},
+                ]
+                self.assertEqual(trick_result(plays), (2, 0))
+
+        # 3-card lead with a pair: both 499s and 599s are smaller than 4s/5s without a pair.
+        for pair_play in (cards('s', 4, 9, 9), cards('s', 5, 9, 9)):
+            for single_rank in (4, 5):
+                with self.subTest(pair_play=pair_play, single_rank=single_rank):
+                    plays = [
+                        {'seat': 0, 'cards': cards('s', 2, 3, 3)},
+                        {'seat': 1, 'cards': pair_play},
+                        {'seat': 2, 'cards': cards('s', single_rank) + cards('d', 6, 7)},
+                    ]
+                    self.assertEqual(trick_result(plays), (2, 0))
+
+    def test_singles_throw_forces_paired_follows_to_compare_as_singles(self):
+        # 2-single throw: club 4,5 vs discard SQ SQ vs club K,K -> club K,K wins (+26).
+        plays = [
+            {'seat': 0, 'cards': cards('c', 4, 5)},
+            {'seat': 1, 'cards': cards('s', 12, 12)},
+            {'seat': 2, 'cards': cards('c', 13, 13)},
+        ]
+        self.assertEqual(trick_result(plays), (2, 26))
+
+        # 3-single throw: 234s vs 566s vs 7s+discards -> 7s wins; 588s beats 7s.
+        plays = [
+            {'seat': 0, 'cards': cards('s', 2, 3, 4)},
+            {'seat': 1, 'cards': cards('s', 5, 6, 6)},
+            {'seat': 2, 'cards': cards('s', 7) + cards('d', 5, 6)},
+        ]
+        self.assertEqual(trick_result(plays), (2, 0))
+        plays[1]['cards'] = cards('s', 5, 8, 8)
+        self.assertEqual(trick_result(plays), (1, 0))
+
+    def test_same_matched_shape_compares_singles_then_matched_components(self):
+        # Same matched shape (1 pair): loose K beats loose 5 even though 88 < 99.
+        plays = [
+            {'seat': 0, 'cards': cards('s', 2, 2, 3, 3)},
+            {'seat': 1, 'cards': cards('s', 4, 13, 8, 8)},
+            {'seat': 2, 'cards': cards('s', 4, 5, 9, 9)},
+        ]
+        self.assertEqual(trick_result(plays), (1, 0))
+
+        # Same matched shape (1 pair): pair + singles (2799s) beats pair alone (QQs),
+        # and no-pair single (7s) beats both.
+        lead = cards('s', 3, 3, 4, 4, 6, 6)
+        bob = cards('s', 12, 12) + cards('h', 9, 8, 7, 6)
+        david = cards('s', 2, 7, 9, 9) + cards('d', 14, 13)
+        emilia = cards('s', 10, 10, 11, 11) + cards('h', 9, 8)
+        caterina = cards('s', 7) + cards('d', 14, 13, 12, 11, 9)
+        self.assertEqual(trick_result([
+            {'seat': 0, 'cards': lead},
+            {'seat': 1, 'cards': bob},
+            {'seat': 2, 'cards': david},
+            {'seat': 3, 'cards': emilia},
+        ]), (2, 32))
+        self.assertEqual(trick_result([
+            {'seat': 0, 'cards': lead},
+            {'seat': 1, 'cards': bob},
+            {'seat': 2, 'cards': caterina},
+            {'seat': 3, 'cards': david},
+            {'seat': 4, 'cards': emilia},
+        ]), (2, 32))
+
+        # 3-tractor following a (2-tractor + pair) throw is evaluated as (2-tractor + pair).
+        self.assertEqual(trick_result([
+            {'seat': 0, 'cards': lead},
+            {'seat': 1, 'cards': cards('s', 7, 7, 8, 8, 9, 9)},
+        ]), (1, 0))
+
+        # On a 2-tractor lead: 2 pairs (6688) < 1 pair + singles (4599).
+        self.assertEqual(trick_result([
+            {'seat': 0, 'cards': cards('s', 2, 2, 3, 3)},
+            {'seat': 1, 'cards': cards('s', 6, 6, 8, 8)},
+            {'seat': 2, 'cards': cards('s', 4, 5, 9, 9)},
+        ]), (2, 0))
+
+        # On a (1 pair + 2 singles) lead: extra pair in 6688 leaves 6 as single (> 5 in 4599).
+        self.assertEqual(trick_result([
+            {'seat': 0, 'cards': cards('s', 2, 2, 3, 4)},
+            {'seat': 1, 'cards': cards('s', 6, 6, 8, 8)},
+            {'seat': 2, 'cards': cards('s', 4, 5, 9, 9)},
+        ]), (1, 0))
+
     def test_follow_requires_suit_and_available_shape(self):
         lead = cards('s', 3, 3, 4, 4, 6, 6)
         tractor = cards('s', 9, 9, 10, 10)

@@ -126,7 +126,7 @@ def taking_risk(
 ) -> tuple[float, float]:
     suit = card_suit(lead[0])
     count = len(lead)
-    value = strength(cards, suit)
+    value = strength(cards, suit, lead)
     own_points = sum(DECK[card].score for card in cards)
     takes = total_cost = 0
     for hands in deals:
@@ -137,12 +137,12 @@ def taking_risk(
                 discard_slots += count - len(suited)
             if count == 1 and suited:
                 # Opponents can duck under this card, or shed a point card when it fits.
-                if (1, 2, card_rank(suited[0])) >= value:
+                if (1, (0,), -1, card_rank(suited[0])) >= value:
                     break
-                points += max(DECK[card].score for card in suited if (1, 2, card_rank(card)) < value)
+                points += max(DECK[card].score for card in suited if (1, (0,), -1, card_rank(card)) < value)
             else:
                 reply = suited if len(suited) <= count else follow_hint(suited, lead)
-                if strength(reply, suit) >= value:
+                if strength(reply, suit, lead) >= value:
                     break
                 points += sum(DECK[card].score for card in reply)
         else:
@@ -174,7 +174,7 @@ def lead_cards(
         for cards in candidates:
             risk = taking_risk(cards, cards, deals, off_suit)
             points = sum(DECK[card].score for card in cards)
-            ranked.append((risk, -points, -len(cards), strength(cards, suit), cards))
+            ranked.append((risk, -points, -len(cards), strength(cards, suit, cards), cards))
     return min(ranked)[-1]
 
 
@@ -203,18 +203,21 @@ def heuristic_play_cards(
         )
         candidates = [follow_hint(sorted(hand, key=priority), lead) for priority in priorities]
 
-    winning = max(strength(play['cards'], suit) for play in plays)
-    losing = [cards for cards in candidates if strength(cards, suit) < winning]
+    winning = max(strength(play['cards'], suit, lead) for play in plays)
+    losing = [cards for cards in candidates if strength(cards, suit, lead) < winning]
     if losing:
         return min(losing, key=lambda cards: (
-            -sum(DECK[card].score for card in cards), -sum(map(card_rank, cards)), strength(cards, suit),
+            -sum(DECK[card].score for card in cards), -sum(map(card_rank, cards)), strength(cards, suit, lead),
         ))
     if len(candidates) == 1:
         return candidates[0]
 
     if last:
+        def invert(st: tuple[int, tuple[int, ...], int, int]) -> tuple[int, tuple[int, ...], int, int]:
+            return (-st[0], tuple(-part for part in st[1]), -st[2], -st[3])
+
         return min(candidates, key=lambda cards: (
-            sum(DECK[card].score for card in cards), tuple(-part for part in strength(cards, suit)),
+            sum(DECK[card].score for card in cards), invert(strength(cards, suit, lead)),
         ))
 
     unseen, void_seats, passed = table_cards(hand, chain(tricks, (plays,)), seat_count, passed)
