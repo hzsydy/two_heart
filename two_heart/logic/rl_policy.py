@@ -24,6 +24,7 @@ except ImportError:
 SUPPORTED_MAGICS = (b'THW2', b'THW3')
 WEIGHTS_MAGIC = b'THW3'
 DEFAULT_WEIGHTS_PATH = Path(__file__).with_name('weights.thw')
+V2_WEIGHTS_PATH = Path(__file__).with_name('weights_v2.thw')
 
 
 def save_weights_file(path: str | Path, tensors: dict[str, tuple[tuple[int, ...], bytes]], meta: dict) -> None:
@@ -720,12 +721,14 @@ class LightweightRLPolicy:
         weights_path: str | Path = DEFAULT_WEIGHTS_PATH,
         *,
         use_search: bool = True,
+        use_guardrails: bool = True,
     ) -> None:
         self.weights_path = Path(weights_path)
         self.w, self.meta = load_weights_file(self.weights_path)
         self.use_np = np is not None
         self.has_v_head = 'play.v_head.weight' in self.w
         self.use_search = use_search and self.has_v_head and self.use_np
+        self.use_guardrails = use_guardrails
 
     def _pass_logits(self, obs: Sequence[float]) -> Sequence[float]:
         w = self.w
@@ -887,6 +890,9 @@ class LightweightRLPolicy:
             logits = self._play_scores(obs, act_feats)
             chosen = cands[max(range(len(cands)), key=lambda i: float(logits[i]))]
 
+        if not self.use_guardrails:
+            return chosen
+
         if plays:
             lead = plays[0]['cards']
             lead_suit = card_suit(lead[0])
@@ -965,18 +971,24 @@ class LightweightRLPolicy:
         return chosen
 
 
-_CACHED_POLICY: LightweightRLPolicy | None = None
-_CACHED_MTIME: float | None = None
+_POLICY_CACHE: dict[tuple[Path, bool, bool], tuple[float, LightweightRLPolicy]] = {}
 
 
-def get_rl_policy(weights_path: str | Path = DEFAULT_WEIGHTS_PATH) -> LightweightRLPolicy | None:
-    """Lazy-load (and hot-reload if updated) the unified 3-7 player RL weights if present."""
-    global _CACHED_POLICY, _CACHED_MTIME
+def get_rl_policy(
+    weights_path: str | Path = DEFAULT_WEIGHTS_PATH,
+    *,
+    use_search: bool = True,
+    use_guardrails: bool = True,
+) -> LightweightRLPolicy | None:
+    """Lazy-load (and hot-reload if updated) unified 3-7 player RL weights if present."""
     path = Path(weights_path)
     if not path.is_file():
         return None
     mtime = path.stat().st_mtime
-    if _CACHED_POLICY is None or _CACHED_MTIME != mtime or _CACHED_POLICY.weights_path != path:
-        _CACHED_POLICY = LightweightRLPolicy(path)
-        _CACHED_MTIME = mtime
-    return _CACHED_POLICY
+    key = (path, use_search, use_guardrails)
+    cached = _POLICY_CACHE.get(key)
+    if cached is None or cached[0] != mtime:
+        policy = LightweightRLPolicy(path, use_search=use_search, use_guardrails=use_guardrails)
+        _POLICY_CACHE[key] = (mtime, policy)
+        return policy
+    return cached[1]

@@ -786,7 +786,7 @@ class OnlineTests(unittest.TestCase):
         hands = [{card['id'] for card in view['hand']} for view in views]
         self.assertEqual(len(set.union(*hands)), 105)
         self.assertTrue(all(set(player) == {'name', 'count', 'passed', 'score', 'total', 'added',
-                                           'computer', 'computerNumber', 'autoplay'}
+                                           'computer', 'computerNumber', 'botLevel', 'autoplay'}
                             for player in views[0]['players']))
         self.assertEqual(self.call(path + '/pass', {'cards': list(hands[1])[:3]}, clients[0])[0], 422)
         with ThreadPoolExecutor() as pool:
@@ -911,6 +911,44 @@ class OnlineTests(unittest.TestCase):
         self.assertEqual((status, room['phase'], room['round'], room['passOffset']), (200, 'pass', 2, 2))
         status, room = self.call(path + '/pass', {'cards': [card['id'] for card in room['hand'][:3]]}, token)
         self.assertEqual((status, room['receiveFrom']), (200, 1))
+
+    def test_add_bots_with_easy_medium_hard_levels_and_persist(self):
+        status, host = self.call('/api/rooms', {'name': '难度测试'})
+        self.assertEqual(status, 200)
+        path = '/api/rooms/' + host['state']['code']
+        token = host['token']
+        self.assertEqual(self.call(path + '/capacity', {'capacity': 4}, token)[0], 200)
+        status, bad = self.call(path + '/addbot', {'level': 'expert'}, token)
+        self.assertEqual((status, bad['code']), (400, 'invalidBotLevel'))
+
+        for level, expected_len in (('easy', 2), ('medium', 3), ('hard', 4)):
+            status, room = self.call(path + '/addbot', {'level': level}, token)
+            self.assertEqual((status, len(room['players'])), (200, expected_len))
+        self.assertEqual(
+            [p['botLevel'] for p in room['players']],
+            [None, 'easy', 'medium', 'hard'],
+        )
+        local_room = Room('TEST01', [
+            Player('房主'),
+            Player('电脑 1', computer_number=1, bot_level='easy'),
+            Player('电脑 2', computer_number=2, bot_level='medium'),
+            Player('电脑 3', computer_number=3, bot_level='hard'),
+        ], limit=200, capacity=4)
+        saved = local_room.to_dict(now_mono=10.0, now_wall=100.0)
+        restored = Room.from_dict(saved, now_mono=11.0, now_wall=101.0)
+        self.assertEqual([p.bot_level for p in restored.players], [None, 'easy', 'medium', 'hard'])
+        status, started = self.call(path + '/start', {}, token)
+        self.assertEqual((status, started['phase']), (200, 'pass'))
+        self.assertEqual(self.call(path + '/pass', {'cards': [c['id'] for c in started['hand'][:3]]}, token)[0], 200)
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            status, view = self.call(path, token=token)
+            self.assertEqual(status, 200)
+            if view['phase'] == 'play' and (view['turn'] == 0 or view['trickNumber'] > 1):
+                break
+            time.sleep(0.02)
+        else:
+            self.fail('Mixed-difficulty bots did not finish pass phase and advance play.')
 
     def test_capacity_and_public_trick_history(self):
         status, host = self.call('/api/rooms', {'name': '人数测试'})

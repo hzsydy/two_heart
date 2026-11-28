@@ -9,7 +9,9 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .logic.computer import pass_cards as computer_pass, play_cards as computer_play
+from .logic.computer import (
+    BOT_LEVELS, DEFAULT_BOT_LEVEL, pass_cards as computer_pass, play_cards as computer_play,
+)
 from .logic.game import (
     CLUB_TWO, DECK, SUITS, GameError, RuleError, card_rank, card_suit, card_view, components, deal_hands,
     follow_hint, smaller_component, sorted_hand, trick_result, validate_follow, validate_lead,
@@ -38,6 +40,7 @@ class Player:
     total: int = 0
     added: int = 0
     computer_number: int | None = None
+    bot_level: str | None = None
     autoplay: bool = False
 
     @property
@@ -58,11 +61,16 @@ class Player:
             'total': self.total,
             'added': self.added,
             'computer_number': self.computer_number,
+            'bot_level': self.bot_level,
             'autoplay': self.autoplay,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> Player:
+        computer_number = data.get('computer_number')
+        level = data.get('bot_level')
+        if computer_number is not None and level not in BOT_LEVELS:
+            level = DEFAULT_BOT_LEVEL
         return cls(
             name=data['name'],
             token=data['token'],
@@ -71,7 +79,8 @@ class Player:
             score=int(data.get('score', 0)),
             total=int(data.get('total', 0)),
             added=int(data.get('added', 0)),
-            computer_number=data.get('computer_number'),
+            computer_number=computer_number,
+            bot_level=level if computer_number is not None else None,
             autoplay=bool(data.get('autoplay', False)),
         )
 
@@ -143,14 +152,14 @@ class Room:
         names.update(f'bot {player.computer_number}' for player in self.players if player.computer)
         return names
 
-    def add_computers(self, target: int) -> None:
+    def add_computers(self, target: int, *, level: str = DEFAULT_BOT_LEVEL) -> None:
         taken = self.taken_names()
         for number in range(1, 8):
             if len(self.players) == target:
                 break
             name = f'电脑 {number}'
             if name not in taken and f'bot {number}' not in taken:
-                self.players.append(Player(name, computer_number=number))
+                self.players.append(Player(name, computer_number=number, bot_level=level))
 
     def remove_computer(self) -> None:
         for seat in reversed(range(len(self.players))):
@@ -159,12 +168,15 @@ class Room:
                 return
         raise RoomError('noBots', '房间里没有电脑玩家。', 409)
 
-    def change_computers(self, seat: int, *, add: bool) -> None:
+    def change_computers(self, seat: int, *, add: bool, level: str | None = None) -> None:
         self.check_lobby_host(seat)
         if add:
             if len(self.players) >= self.capacity:
                 raise RoomError('roomFull', '房间已满。', 409)
-            self.add_computers(max(3, len(self.players) + 1))
+            if level is None:
+                self.add_computers(max(3, len(self.players) + 1), level=DEFAULT_BOT_LEVEL)
+            else:
+                self.add_computers(len(self.players) + 1, level=level)
         else:
             self.remove_computer()
         self.touch()
@@ -178,7 +190,11 @@ class Room:
             if not fill:
                 count = self.capacity - len(self.players)
                 raise RoomError('morePlayers', f'还差 {count} 位玩家。', count=count)
-            self.add_computers(self.capacity)
+            fill_level = next(
+                (p.bot_level for p in reversed(self.players) if p.computer and p.bot_level in BOT_LEVELS),
+                DEFAULT_BOT_LEVEL,
+            )
+            self.add_computers(self.capacity, level=fill_level)
         if self.phase in ('lobby', 'match_end'):
             self.limit = limit
             self.round = 0
@@ -312,17 +328,20 @@ class Room:
         if self.phase == 'pass':
             for seat, player in enumerate(self.players):
                 if player.automated and player.passed is None:
+                    level = (player.bot_level or DEFAULT_BOT_LEVEL) if player.computer else DEFAULT_BOT_LEVEL
                     self.submit_pass(
                         seat,
                         computer_pass(
                             player.hand,
                             seat_count=len(self.players),
                             pass_offset=self.pass_offset,
+                            level=level,
                         ),
                     )
         elif self.phase == 'play' and self.players[self.turn].automated:
             seat = self.turn
             player = self.players[seat]
+            level = (player.bot_level or DEFAULT_BOT_LEVEL) if player.computer else DEFAULT_BOT_LEVEL
             recipient = (seat + self.pass_offset) % len(self.players)
             source = self.players[self.receive_from(seat)] if self.round else None
             cards = computer_play(
@@ -335,6 +354,7 @@ class Room:
                 round_scores=[other.score for other in self.players],
                 pass_offset=self.pass_offset,
                 received=source.passed if source and source.passed else None,
+                level=level,
             )
             self.play(seat, cards, self.revision)
 
@@ -377,6 +397,7 @@ class Room:
                     'name': other.name, 'count': len(other.hand), 'passed': other.passed is not None,
                     'score': other.score, 'total': other.total, 'added': other.added,
                     'computer': other.computer, 'computerNumber': other.computer_number,
+                    'botLevel': other.bot_level,
                     'autoplay': other.autoplay,
                 }
                 for other in self.players
@@ -461,6 +482,12 @@ def trick_view(trick: dict) -> dict:
 def seat_capacity(value: object) -> int:
     if type(value) is not int or not 3 <= value <= 7:
         raise RoomError('invalidCapacity', '请选择 3 到 7 人。')
+    return value
+
+
+def bot_level(value: object) -> str:
+    if not isinstance(value, str) or value not in BOT_LEVELS:
+        raise RoomError('invalidBotLevel', '电脑难度无效。')
     return value
 
 

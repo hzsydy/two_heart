@@ -9,11 +9,24 @@ from .game import (
     CLUB_TWO, DECK, SUITS, card_rank, card_suit, components, deck_for_seats, follow_hint,
     rank_groups, strength,
 )
-from .rl_policy import get_rl_policy
+from .rl_policy import DEFAULT_WEIGHTS_PATH, V2_WEIGHTS_PATH, LightweightRLPolicy, get_rl_policy
 
 
+BOT_LEVELS = ('easy', 'medium', 'hard')
+DEFAULT_BOT_LEVEL = 'hard'
 SUIT_SAMPLES = 16
 KnownPass = tuple[int, list[int]]
+
+
+def _policy_for_level(level: str) -> LightweightRLPolicy | None:
+    if level == 'easy':
+        return None
+    if level == 'medium':
+        policy = get_rl_policy(V2_WEIGHTS_PATH, use_search=False, use_guardrails=False)
+        if policy is not None:
+            return policy
+        return get_rl_policy(DEFAULT_WEIGHTS_PATH, use_search=False, use_guardrails=False)
+    return get_rl_policy(DEFAULT_WEIGHTS_PATH, use_search=True, use_guardrails=True)
 
 
 def heuristic_pass_cards(hand: list[int]) -> list[int]:
@@ -49,9 +62,10 @@ def pass_cards(
     seat_count: int = 3,
     pass_offset: int = 1,
     use_rl: bool = True,
+    level: str = DEFAULT_BOT_LEVEL,
 ) -> list[int]:
-    if use_rl and seat_count in HAND_SIZE_BY_SEATS and len(hand) == HAND_SIZE_BY_SEATS[seat_count]:
-        policy = get_rl_policy()
+    if use_rl and level != 'easy' and seat_count in HAND_SIZE_BY_SEATS and len(hand) == HAND_SIZE_BY_SEATS[seat_count]:
+        policy = _policy_for_level(level)
         if policy is not None:
             return policy.select_pass(hand, seat_count=seat_count, pass_offset=pass_offset)
     return heuristic_pass_cards(hand)
@@ -244,12 +258,13 @@ def play_cards(
     pass_offset: int = 1,
     received: list[int] | None = None,
     use_rl: bool = True,
+    level: str = DEFAULT_BOT_LEVEL,
 ) -> list[int]:
     tricks_list = list(tricks)
-    if use_rl and seat_count in DECK_SIZE_BY_SEATS:
+    if use_rl and level != 'easy' and seat_count in DECK_SIZE_BY_SEATS:
         played_count = sum(len(play['cards']) for trick in tricks_list for play in trick)
         if played_count + seat_count * len(hand) == DECK_SIZE_BY_SEATS[seat_count]:
-            policy = get_rl_policy()
+            policy = _policy_for_level(level)
             if policy is not None:
                 return policy.select_play(
                     hand=hand,

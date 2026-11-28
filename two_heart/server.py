@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from .logic.game import GameError, RuleError, follow_suggestions
 from .logic.rl_policy import get_rl_policy
-from .rooms import ROOM_ALPHABET, RoomError, Rooms, score_limit, seat_capacity
+from .rooms import ROOM_ALPHABET, RoomError, Rooms, bot_level, score_limit, seat_capacity
 
 
 WEB_ROOT = Path(__file__).with_name('web')
@@ -232,8 +232,13 @@ class GameHandler(BaseHTTPRequestHandler):
             room.start(seat, score_limit(data.get('limit', room.limit)), fill=data.get('fill') is True)
         elif action == 'capacity':
             room.set_capacity(seat, seat_capacity(data.get('capacity')))
-        elif action in ('addbot', 'removebot'):
-            room.change_computers(seat, add=action == 'addbot')
+        elif action == 'addbot':
+            raw_level = data.get('level')
+            room.change_computers(
+                seat, add=True, level=bot_level(raw_level) if raw_level is not None else None,
+            )
+        elif action == 'removebot':
+            room.change_computers(seat, add=False)
         elif action == 'autoplay':
             enabled = data.get('enabled')
             if type(enabled) is not bool:

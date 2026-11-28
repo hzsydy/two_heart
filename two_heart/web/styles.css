@@ -447,8 +447,13 @@ html[lang="en"] .table-vacant h2 { font-size: clamp(1.05rem, 2.2vw, 1.55rem); }
 .settings input, .settings select { margin-bottom: 12px; }
 .settings .button { white-space: normal; }
 .next-pass { margin-bottom: 12px; color: var(--muted); font-size: .875rem; line-height: 1.45; }
-.computer-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 12px; }
-.computer-actions .button { flex: 1; padding-inline: 9px; }
+.computer-actions { display: grid; gap: 6px; margin-bottom: 12px; }
+.computer-label { color: #d8e4d8; font-size: .875rem; font-weight: 650; }
+.bot-tier-buttons { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
+.bot-tier-buttons .button { padding: 8px 6px; font-size: .82rem; }
+.bot-easy { border-color: #5e8f75; }
+.bot-medium { border-color: #a39a62; }
+.bot-hard { border-color: #c87b75; color: #ffe6dc; }
 select {
   appearance: none;
   padding-right: 34px;

@@ -128,8 +128,13 @@
               </select>
             </div>
             <div id="computer-actions" class="computer-actions" hidden>
-              <button type="button" id="add-computer" class="button secondary">加入电脑</button>
-              <button type="button" id="remove-computer" class="button quiet" data-i18n="removeBot" hidden>移除电脑</button>
+              <span class="computer-label" data-i18n="addBotHeading">加入电脑</span>
+              <div class="bot-tier-buttons">
+                <button type="button" class="button secondary bot-add bot-easy" data-bot-level="easy" data-i18n="addBotEasy">简单 v1</button>
+                <button type="button" class="button secondary bot-add bot-medium" data-bot-level="medium" data-i18n="addBotMedium">中等 v2</button>
+                <button type="button" class="button secondary bot-add bot-hard" data-bot-level="hard" data-i18n="addBotHard">困难 v3</button>
+              </div>
+              <button type="button" id="remove-computer" class="button quiet wide" data-i18n="removeBot" hidden>移除电脑</button>
             </div>
             <p id="next-pass" class="next-pass"></p>
             <div id="limit-field">

@@ -256,8 +256,14 @@ function passDescription(offset, capacity) {
   return t("passDescription", { direction: passDirection(offset, capacity) });
 }
 
+const botTierLabels = { easy: "v1", medium: "v2", hard: "v3" };
+
 function playerName(player) {
-  return player.computer ? t("botName", { number: player.computerNumber }) : player.name;
+  if (!player.computer) return player.name;
+  const tier = botTierLabels[player.botLevel];
+  return tier
+    ? t("botNameLeveled", { number: player.computerNumber, tier })
+    : t("botName", { number: player.computerNumber });
 }
 
 function cardLabel(card) {
@@ -446,9 +452,9 @@ function renderSettings() {
   capacity.disabled = busy;
   if (!busy) capacity.value = state.capacity;
   const empty = state.capacity - state.players.length;
-  const add = byId("add-computer");
-  add.textContent = state.players.length === 1 ? t("addBots", { count: 2 }) : t("addBot");
-  add.disabled = busy || !empty;
+  for (const button of document.querySelectorAll(".bot-add")) {
+    button.disabled = busy || !empty;
+  }
   const remove = byId("remove-computer");
   remove.hidden = !state.players.some((player) => player.computer);
   remove.disabled = busy;
@@ -1082,7 +1088,9 @@ byId("game-history").addEventListener("toggle", refreshHistory);
 byId("seat-capacity").addEventListener("change", (event) => {
   action("capacity", { capacity: Number(event.target.value) });
 });
-byId("add-computer").addEventListener("click", () => action("addbot", {}));
+for (const button of document.querySelectorAll(".bot-add")) {
+  button.addEventListener("click", () => action("addbot", { level: button.dataset.botLevel }));
+}
 byId("remove-computer").addEventListener("click", () => action("removebot", {}));
 byId("start-form").addEventListener("submit", (event) => {
   event.preventDefault();
