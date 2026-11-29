@@ -25,7 +25,6 @@ except ImportError:
 SUPPORTED_MAGICS = (b'THW2', b'THW3')
 WEIGHTS_MAGIC = b'THW3'
 DEFAULT_WEIGHTS_PATH = Path(__file__).with_name('weights.thw')
-V2_WEIGHTS_PATH = Path(__file__).with_name('weights_v2.thw')
 
 
 def save_weights_file(path: str | Path, tensors: dict[str, tuple[tuple[int, ...], bytes]], meta: dict) -> None:

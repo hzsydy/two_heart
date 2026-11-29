@@ -130,4 +130,28 @@ dmypy.json
 
 # RL training checkpoints (lightweight exported weights are tracked separately)
 checkpoints/
+*.pt
+*.pth
+*.ckpt
+
+# Local private agent notes and server-specific deploy configs
+AGENTS.md
+AGENTS.local.md
+CLAUDE.local.md
+.claude/
+.codex/
+.cursor/
+deploy/two-heart-11452.nginx.conf
+deploy/*.local.*
+.env.*
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*~
+
 
