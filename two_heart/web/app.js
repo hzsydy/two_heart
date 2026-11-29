@@ -4,7 +4,7 @@ const byId = (id) => document.getElementById(id);
 const roomPattern = /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/;
 const apiBase = new URL("./api/rooms", location.href);
 const infoUrl = new URL("./api/info", location.href);
-const ranks = { 10: "T", 11: "J", 12: "Q", 13: "K", 14: "A" };
+const ranks = { 11: "J", 12: "Q", 13: "K", 14: "A" };
 const suitOrder = ["s", "h", "c", "d"];
 const suits = { s: "♠", h: "♥", c: "♣", d: "♦" };
 const suitKeys = { s: "spades", h: "hearts", c: "clubs", d: "diamonds" };

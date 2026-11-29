@@ -30,7 +30,7 @@ Motivated by [Tractor](https://www.pagat.com/kt5/tractor.html), a popular 2-deck
 
 ### 如何判断大小：单张牌与大小王
 
-* 单张点数从小到大为：`2 < 3 < 4 < 5 < 6 < 7 < 8 < 9 < T < J < Q < K < A < 小王 < 大王`（界面中 `T` 表示 `10`）。
+* 单张点数从小到大为：`2 < 3 < 4 < 5 < 6 < 7 < 8 < 9 < 10 < J < Q < K < A < 小王 < 大王`。
 * 相同牌型与点数时，**先出为小、后出为大**。
 * 有本花色必须优先跟出本花色；没有本花色时垫出的其他花色牌永远最小。
 * **大小王例外**：大王和小王在花色上归为红心（计 0 分），且点数紧接 `♥A`（因此 `♥AA + 小王小王`、`小王小王 + 大王大王` 均构成红心拖拉机）；在**非红心墩**作为垫牌打出时视为最大（`大王 > 小王 > 本花色所有牌`）。跟对子或拖拉机时，垫王同样遵循「牌型越整齐越小」——成对垫王小于散垫单王（例如跟 `♠33` 时，`大王大王 < ♠5 + 小王`）。
@@ -50,7 +50,7 @@ Motivated by [Tractor](https://www.pagat.com/kt5/tractor.html), a popular 2-deck
 
 > 例子 1：Alice 出了 ♠AA，Bob 出了 ♠QQ，Caterina 出了 ♠34，David 出了 ♠5♥2，Emilia 出了 ♥AK。Alice 和 Bob 都是对子（较小），Emilia 全垫最小；Caterina 与 David 均无对子，比较最大同花单张 `♠5 > ♠4`，因此 David 赢墩得 29 分。
 
-> 例子 2：Alice 甩 ♠334466。Bob 出了 ♠QQ♥9876，Caterina 出了 ♠7♦AKQJ9，David 出了 ♠2799♦AK，Emilia 出了 ♠JJTT♥98（有拖拉机必须跟拖拉机）。Emilia 跟出了拖拉机最小；Bob 和 David 各跟出 1 对（Bob 无散牌，David 带散牌 ♠7）；Caterina 没有对子（0 对）最大，因此 Caterina 赢墩得 32 分。
+> 例子 2：Alice 甩 ♠334466。Bob 出了 ♠QQ♥9876，Caterina 出了 ♠7♦AKQJ9，David 出了 ♠2799♦AK，Emilia 出了 ♠JJ1010♥98（有拖拉机必须跟拖拉机）。Emilia 跟出了拖拉机最小；Bob 和 David 各跟出 1 对（Bob 无散牌，David 带散牌 ♠7）；Caterina 没有对子（0 对）最大，因此 Caterina 赢墩得 32 分。
 
 ### 甩牌与甩牌失败
 

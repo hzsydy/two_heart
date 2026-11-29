@@ -201,7 +201,7 @@ const messages = {
   rulesHeartBreak: ["有人垫出红心", "Heart played"],
   rulesHeartOpen: ["红心已破 · ✓ 可领", "Broken · ✓ Can lead"],
   rulesRanksTitle: ["3. 点数与牌型大小", "3. Card ranks & strength"],
-  rulesRanksLead: ["牌型越整齐越小，单张反而更大！T 表示 10，大小王归为红心。", "Cleaner structures are smaller; singles are larger! T = 10, Jokers count as hearts."],
+  rulesRanksLead: ["牌型越整齐越小，单张反而更大！大小王归为红心。", "Cleaner structures are smaller; singles are larger! Jokers count as hearts."],
   rulesRankStripLabel: ["单张点数（小 → 大）", "Single ranks (low → high)"],
   rulesLadderHint: ["牌型大小（最小安全 → 最大吃分）", "Hand types (smallest safe → largest wins)"],
   rulesStepDiscard: ["全垫牌", "All discard"],
