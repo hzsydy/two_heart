@@ -77,8 +77,6 @@ python3 -m unittest -v test_two_heart.py
 
 ## Credits
 
-原作：鸽子
-
-测试：鸽子的大学舍友们
-
-程序：TBD
+* 设计：我
+* 测试：我和我的舍友们
+* 程序：Gemini 4 Neon, GPT 6.2 Sol
