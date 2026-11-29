@@ -35,6 +35,7 @@ let invitedRoom = "";
 let connected = true;
 let inviteCopied = false;
 let aiInfo = null;
+let botElos = { easy: 1200, medium: 1265, hard: 1337 };
 let activeRooms = [];
 let roomsLoadError = false;
 const shownErrors = new Map();
@@ -169,6 +170,13 @@ function renderEntry() {
   }
 }
 
+function renderBotElos() {
+  for (const node of document.querySelectorAll("[data-bot-elo]")) {
+    const elo = botElos[node.dataset.botElo];
+    if (elo !== undefined) node.textContent = `Elo ${Math.round(Number(elo))}`;
+  }
+}
+
 async function loadServerInfo() {
   try {
     const response = await fetch(infoUrl, { cache: "no-store" });
@@ -176,7 +184,12 @@ async function loadServerInfo() {
     const data = await response.json();
     if (data?.ai) {
       aiInfo = data.ai;
+      if (data.ai.botElos && typeof data.ai.botElos === "object") {
+        botElos = { ...botElos, ...data.ai.botElos };
+        renderBotElos();
+      }
       renderEntry();
+      if (state) renderRoom();
     }
   } catch {
     // Non-fatal: keep version note hidden if info endpoint is unreachable.
@@ -400,9 +413,13 @@ const botTierKeys = { easy: "botTierEasy", medium: "botTierMedium", hard: "botTi
 function playerName(player) {
   if (!player.computer) return player.name;
   const tierKey = botTierKeys[player.botLevel];
-  return tierKey
-    ? t("botNameLeveled", { number: player.computerNumber, tier: t(tierKey) })
-    : t("botName", { number: player.computerNumber });
+  if (!tierKey) return t("botName", { number: player.computerNumber });
+  const elo = botElos[player.botLevel];
+  return t("botNameLeveled", {
+    number: player.computerNumber,
+    tier: t(tierKey),
+    elo: elo !== undefined ? Math.round(Number(elo)) : "",
+  });
 }
 
 function cardLabel(card) {
@@ -1291,6 +1308,7 @@ function renderRules() {
 
 function renderLanguage() {
   translateDocument();
+  renderBotElos();
   renderRules();
   renderEntry();
   connectionStatus(connected);

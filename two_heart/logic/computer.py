@@ -9,24 +9,83 @@ from .game import (
     CLUB_TWO, DECK, SUITS, card_rank, card_suit, components, deck_for_seats, follow_hint,
     rank_groups, strength,
 )
-from .rl_policy import DEFAULT_WEIGHTS_PATH, V2_WEIGHTS_PATH, LightweightRLPolicy, get_rl_policy
+from .rl_policy import DEFAULT_WEIGHTS_PATH, LightweightRLPolicy, get_rl_policy
 
 
 BOT_LEVELS = ('easy', 'medium', 'hard')
+# Calibrated via 3-7P duplicate-deal Bradley-Terry Elo tournament (1,478 games, anchor: easy=1200).
+BOT_ELOS = {'easy': 1200, 'medium': 1265, 'hard': 1337}
 DEFAULT_BOT_LEVEL = 'hard'
 SUIT_SAMPLES = 16
 KnownPass = tuple[int, list[int]]
 
 
 def _policy_for_level(level: str) -> LightweightRLPolicy | None:
-    if level == 'easy':
+    if level != 'hard':
         return None
-    if level == 'medium':
-        policy = get_rl_policy(V2_WEIGHTS_PATH, use_search=False, use_guardrails=False)
-        if policy is not None:
-            return policy
-        return get_rl_policy(DEFAULT_WEIGHTS_PATH, use_search=False, use_guardrails=False)
     return get_rl_policy(DEFAULT_WEIGHTS_PATH, use_search=True, use_guardrails=True)
+
+
+def easy_pass_cards(hand: list[int]) -> list[int]:
+    """Simple rule-based pass: dump ♠Q and highest-rank cards without cutting short suits."""
+    ordered = sorted(
+        hand,
+        key=lambda card: (1 if DECK[card].score == 13 else 0, card_rank(card), DECK[card].score),
+        reverse=True,
+    )
+    return ordered[:min(3, len(hand))]
+
+
+def easy_play_cards(
+    hand: list[int], plays: list[dict], *, first: bool, hearts_broken: bool, last: bool,
+) -> list[int]:
+    """Simple rule-based play: never throws, no card counting or sampling."""
+    if not plays:
+        if first:
+            return [CLUB_TWO]
+        non_hearts = [card for card in hand if card_suit(card) != 'h']
+        pool = hand if (hearts_broken or not non_hearts) else non_hearts
+        # Strictly lead a single low card (never leads pairs/tractors or throws).
+        return [min(pool, key=lambda card: (card_rank(card), DECK[card].score))]
+
+    lead = plays[0]['cards']
+    suit = card_suit(lead[0])
+    non_heart = suit != 'h'
+    if len(lead) == 1:
+        suited = [card for card in hand if card_suit(card) == suit]
+        if suited:
+            winning = max(strength(play['cards'], suit, lead) for play in plays)
+            losing = [card for card in suited if strength([card], suit, lead) < winning]
+            if losing:
+                # Dump ♠Q when it can duck; otherwise duck with the lowest card (naive beginner habit).
+                return [min(losing, key=lambda card: (-1 if DECK[card].score == 13 else 0, card_rank(card)))]
+            return [min(suited, key=lambda card: (card_rank(card), DECK[card].score))]
+
+        pool = hand
+        if first:
+            non_scoring = [card for card in hand if DECK[card].score == 0]
+            if non_scoring:
+                pool = non_scoring
+        # Avoid discarding a Joker on a non-heart trick unless forced; otherwise dump points / high rank.
+        return [min(
+            pool,
+            key=lambda card: (
+                1 if (non_heart and DECK[card].is_joker) else 0,
+                -DECK[card].score,
+                -card_rank(card),
+            ),
+        )]
+
+    # Multi-card follow: single-pass legal follow without searching ducking/risk combinations.
+    ordered = sorted(
+        hand,
+        key=lambda card: (
+            card_rank(card) if card_suit(card) == suit else 0,
+            1 if (card_suit(card) != suit and non_heart and DECK[card].is_joker) else 0,
+            -card_rank(card) if card_suit(card) != suit else 0,
+        ),
+    )
+    return follow_hint(ordered, lead, first=first)
 
 
 def heuristic_pass_cards(hand: list[int]) -> list[int]:
@@ -64,7 +123,9 @@ def pass_cards(
     use_rl: bool = True,
     level: str = DEFAULT_BOT_LEVEL,
 ) -> list[int]:
-    if use_rl and level != 'easy' and seat_count in HAND_SIZE_BY_SEATS and len(hand) == HAND_SIZE_BY_SEATS[seat_count]:
+    if level == 'easy':
+        return easy_pass_cards(hand)
+    if use_rl and level == 'hard' and seat_count in HAND_SIZE_BY_SEATS and len(hand) == HAND_SIZE_BY_SEATS[seat_count]:
         policy = _policy_for_level(level)
         if policy is not None:
             return policy.select_pass(hand, seat_count=seat_count, pass_offset=pass_offset)
@@ -266,8 +327,10 @@ def play_cards(
     level: str = DEFAULT_BOT_LEVEL,
     throw_penalty: int = 0,
 ) -> list[int]:
+    if level == 'easy':
+        return easy_play_cards(hand, plays, first=first, hearts_broken=hearts_broken, last=last)
     tricks_list = list(tricks)
-    if use_rl and level != 'easy' and seat_count in DECK_SIZE_BY_SEATS:
+    if use_rl and level == 'hard' and seat_count in DECK_SIZE_BY_SEATS:
         played_count = sum(len(play['cards']) for trick in tricks_list for play in trick)
         if played_count + seat_count * len(hand) == DECK_SIZE_BY_SEATS[seat_count]:
             policy = _policy_for_level(level)

@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from ..logic.computer import (
+    easy_pass_cards as easy_pass, easy_play_cards as easy_play,
     heuristic_pass_cards as heuristic_pass, heuristic_play_cards as heuristic_play,
 )
 from ..logic.features import encode_play_obs
@@ -39,13 +40,15 @@ AUDIT_METRICS = (
 @dataclass
 class AgentSpec:
     name: str
-    kind: str  # 'heuristic' | 'random' | 'rl' | 'rl_pimc' | 'rl_policy'
+    kind: str  # 'easy' | 'heuristic' | 'random' | 'rl' | 'rl_pimc' | 'rl_policy'
     weights: dict[str, np.ndarray] | None = None
     path: str | None = None
 
 
 def load_agent_spec(spec_str: str) -> AgentSpec:
     """Parse named or unnamed weights with optional :pimc or :policy mode."""
+    if spec_str == 'easy':
+        return AgentSpec(name='easy', kind='easy')
     if spec_str == 'heuristic':
         return AgentSpec(name='heuristic', kind='heuristic')
     if spec_str == 'random':
@@ -89,7 +92,10 @@ def _play_elo_batch(args: tuple, audit: bool = False) -> list[dict]:
 
         for seat in range(seat_count):
             spec = agent_map[seat_names[seat]]
-            if spec['kind'] == 'heuristic':
+            if spec['kind'] == 'easy':
+                for c in easy_pass(env.hands[seat]):
+                    env.step_pass_card(seat, c)
+            elif spec['kind'] == 'heuristic':
                 for c in heuristic_pass(env.hands[seat]):
                     env.step_pass_card(seat, c)
             elif spec['kind'] == 'random':
@@ -105,7 +111,15 @@ def _play_elo_batch(args: tuple, audit: bool = False) -> list[dict]:
         while env.phase == 'play':
             seat = env.turn
             spec = agent_map[seat_names[seat]]
-            if spec['kind'] == 'heuristic':
+            if spec['kind'] == 'easy':
+                cards = easy_play(
+                    env.hands[seat],
+                    env.plays,
+                    first=(env.trick_number == 1),
+                    hearts_broken=env.hearts_broken,
+                    last=(len(env.plays) + 1 == seat_count),
+                )
+            elif spec['kind'] == 'heuristic':
                 recipient = (seat + env.pass_offset) % seat_count
                 cards = heuristic_play(
                     env.hands[seat],
@@ -391,6 +405,8 @@ def run_elo_tournament(
     seed: int = 7777,
     workers: int = 10,
     executor: ProcessPoolExecutor | None = None,
+    anchor_name: str = ANCHOR_NAME,
+    anchor_elo: float = ANCHOR_ELO,
 ) -> dict:
     """Run a parallel multi-player duplicate-deal tournament and compute Elo ratings."""
     default_deals = {3: 45, 4: 36, 5: 30, 6: 26, 7: 22}
@@ -415,12 +431,16 @@ def run_elo_tournament(
         if own_exec:
             executor.shutdown(wait=True)
 
-    overall_elo, overall_ci = compute_elo_with_ci(names, all_outcomes, seed=seed + 1)
+    overall_elo, overall_ci = compute_elo_with_ci(
+        names, all_outcomes, anchor_name=anchor_name, anchor_elo=anchor_elo, seed=seed + 1,
+    )
 
     by_seat_elo: dict[int, dict[str, float]] = {}
     for sc in seat_counts:
         sc_outcomes = [o for o in all_outcomes if o['seat_count'] == sc]
-        elo_sc, _ = compute_elo_with_ci(names, sc_outcomes, bootstrap_samples=0)
+        elo_sc, _ = compute_elo_with_ci(
+            names, sc_outcomes, anchor_name=anchor_name, anchor_elo=anchor_elo, bootstrap_samples=0,
+        )
         by_seat_elo[sc] = elo_sc
 
     # Per-agent summary stats
@@ -459,7 +479,7 @@ def run_elo_tournament(
         })
 
     return {
-        'anchor': {'name': ANCHOR_NAME, 'elo': ANCHOR_ELO},
+        'anchor': {'name': anchor_name, 'elo': anchor_elo},
         'total_games': len(all_outcomes),
         'seat_counts': list(seat_counts),
         'leaderboard': leaderboard,
@@ -497,6 +517,8 @@ def main() -> None:
     p.add_argument('--seed', type=int, default=7777)
     p.add_argument('--workers', type=int, default=min(10, os.cpu_count() or 4))
     p.add_argument('--audit-deals', type=int, default=0, help='Run a mistake audit with this many deals per table size.')
+    p.add_argument('--anchor-name', type=str, default=ANCHOR_NAME)
+    p.add_argument('--anchor-elo', type=float, default=ANCHOR_ELO)
     p.add_argument('--out', type=str, default='checkpoints/elo_leaderboard.json')
     args = p.parse_args()
 
@@ -522,6 +544,7 @@ def main() -> None:
     report = run_elo_tournament(
         agents, seat_counts=seat_counts, deals_per_seat=deals,
         seed=args.seed, workers=args.workers,
+        anchor_name=args.anchor_name, anchor_elo=args.anchor_elo,
     )
     dt = time.monotonic() - t0
     print(format_leaderboard(report))

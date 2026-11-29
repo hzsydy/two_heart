@@ -590,7 +590,13 @@ html[lang="en"] .table-vacant h2 { font-size: clamp(1.05rem, 2.2vw, 1.55rem); }
 .computer-actions { display: grid; gap: 6px; margin-bottom: 12px; }
 .computer-label { color: #d8e4d8; font-size: .875rem; font-weight: 650; }
 .bot-tier-buttons { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
-.bot-tier-buttons .button { padding: 8px 6px; font-size: .82rem; }
+.bot-tier-buttons .button {
+  display: grid; gap: 2px; justify-items: center;
+  padding: 7px 6px; font-size: .82rem; line-height: 1.2;
+}
+.bot-tier-buttons .bot-elo {
+  font-size: .72rem; font-weight: 500; font-variant-numeric: tabular-nums; color: var(--muted);
+}
 .bot-easy { border-color: #5e8f75; }
 .bot-medium { border-color: #a39a62; }
 .bot-hard { border-color: #c87b75; color: #ffe6dc; }

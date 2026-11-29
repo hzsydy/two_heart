@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from .logic.computer import BOT_ELOS
 from .logic.game import GameError, RuleError, follow_suggestions
 from .logic.rl_policy import get_rl_policy
 from .rooms import (
@@ -481,11 +482,12 @@ class GameHandler(BaseHTTPRequestHandler):
                         'version': meta.get('version') or ('RL v3.0' if meta.get('_format') == 'THW3' else 'RL v2.1'),
                         'iter': meta.get('iter'),
                         'games': meta.get('total_games'),
-                        'elo': meta.get('elo'),
+                        'elo': BOT_ELOS['hard'],
+                        'botElos': dict(BOT_ELOS),
                         'seats': meta.get('seats', [3, 4, 5, 6, 7]),
                     }
                 else:
-                    ai_info = {'mode': 'heuristic', 'version': 'Heuristic v1'}
+                    ai_info = {'mode': 'heuristic', 'version': 'Heuristic v1', 'botElos': dict(BOT_ELOS)}
                 self.send_json(200, {'ai': ai_info})
                 return
             if url.path == '/api/rooms':

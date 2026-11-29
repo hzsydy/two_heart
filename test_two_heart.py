@@ -13,6 +13,7 @@ from urllib.request import Request, urlopen
 
 from two_heart.logic.candidates import canonical_key, play_candidates
 from two_heart.logic.computer import (
+    BOT_ELOS, _policy_for_level, heuristic_pass_cards, heuristic_play_cards,
     pass_cards as computer_pass, play_cards as computer_play, sample_suit_hands, table_cards,
 )
 from two_heart.logic.game import (
@@ -756,6 +757,85 @@ class RulesTests(unittest.TestCase):
             low_club + diamond, [], first=False, hearts_broken=False, last=False, tricks=tricks,
         ), diamond)
 
+    def test_easy_and_medium_bot_tier_behavior_and_no_throws(self):
+        # Medium uses the classic heuristic (no RL policy); only Hard loads RL weights.
+        self.assertIsNone(_policy_for_level('easy'))
+        self.assertIsNone(_policy_for_level('medium'))
+        self.assertEqual(BOT_ELOS['easy'], 1200)
+        self.assertLess(BOT_ELOS['easy'], BOT_ELOS['medium'])
+        self.assertLess(BOT_ELOS['medium'], BOT_ELOS['hard'])
+
+        # Passing: Medium cuts short low clubs to create a void; Easy simply dumps ♠Q and highest ranks.
+        clubs = cards('c', 3, 4)
+        spades = cards('s', 4, 8, 12, 13, 14)
+        hearts = cards('h', 3, 5, 7, 11, 16)
+        diamonds = cards('d', 3, 5, 7, 12, 14)
+        hand = clubs + spades + hearts + diamonds
+        self.assertCountEqual(computer_pass(hand, level='medium'), heuristic_pass_cards(hand))
+        self.assertCountEqual(computer_pass(hand, level='medium'), clubs + [spades[2]])
+        easy_out = computer_pass(hand, level='easy')
+        self.assertEqual(len(easy_out), 3)
+        self.assertIn(spades[2], easy_out)   # ♠Q
+        self.assertIn(hearts[-1], easy_out)  # Red Joker
+        self.assertFalse(set(clubs).issubset(set(easy_out)))
+
+        # Medium stays on heuristic even for full 3-player 35-card hands (never calls RL).
+        full_hand = deal_hands(3)[0]
+        self.assertEqual(
+            computer_pass(full_hand, seat_count=3, level='medium'),
+            heuristic_pass_cards(full_hand),
+        )
+        self.assertEqual(
+            computer_play(full_hand, [], first=False, hearts_broken=True, last=False, seat_count=3, level='medium'),
+            heuristic_play_cards(full_hand, [], first=False, hearts_broken=True, last=False, seat_count=3),
+        )
+
+        # Easy never throws: leads a single low card even with pairs/tractors, and respects unbroken hearts.
+        tractor_hand = cards('s', 3, 3, 4, 4, 6, 6) + cards('h', 2, 2)
+        lead_unbroken = computer_play(
+            tractor_hand, [], first=False, hearts_broken=False, last=False, level='easy',
+        )
+        self.assertEqual(len(lead_unbroken), 1)
+        self.assertEqual((card_suit(lead_unbroken[0]), card_rank(lead_unbroken[0])), ('s', 3))
+        validate_lead(tractor_hand, lead_unbroken, False, False)
+
+        lead_broken = computer_play(
+            tractor_hand, [], first=False, hearts_broken=True, last=False, level='easy',
+        )
+        self.assertEqual(len(lead_broken), 1)
+        self.assertEqual((card_suit(lead_broken[0]), card_rank(lead_broken[0])), ('h', 2))
+        validate_lead(tractor_hand, lead_broken, False, True)
+
+        # Easy avoids discarding Jokers on non-heart tricks when other cards exist.
+        void_hand = cards('h', 16, 10) + cards('d', 14)
+        discard = computer_play(
+            void_hand, [{'seat': 0, 'cards': cards('c', 5)}],
+            first=False, hearts_broken=True, last=False, level='easy',
+        )
+        self.assertEqual(discard, cards('h', 10))
+
+        # Full deals across 3-7 players with easy & medium bots complete legally with 52 total points.
+        for seats in range(3, 8):
+            with self.subTest(seats=seats):
+                players = [
+                    Player(f'电脑 {i}', computer_number=i, bot_level='easy' if i % 2 else 'medium')
+                    for i in range(1, seats + 1)
+                ]
+                room = Room('AAAAAA', players, 9999, capacity=seats)
+                room.start(0, 9999)
+                room.advance_computer()
+                for _ in range(110):
+                    if room.phase != 'play':
+                        break
+                    seat = room.turn
+                    is_easy_lead = (not room.plays and room.players[seat].bot_level == 'easy')
+                    room.advance_computer()
+                    if is_easy_lead and room.plays:
+                        self.assertEqual(len(room.plays[0]['cards']), 1)
+                        self.assertIsNone(room.challenge)
+                self.assertEqual(room.phase, 'round_end')
+                self.assertEqual(sum(player.score for player in room.players), 52)
+
     def test_computers_can_finish_mixed_tables(self):
         for seats in range(3, 8):
             with self.subTest(seats=seats):
@@ -1010,6 +1090,8 @@ class OnlineTests(unittest.TestCase):
         info_status, info_data = self.call('/api/info')
         self.assertEqual(info_status, 200)
         self.assertEqual(info_data['ai']['mode'], 'rl')
+        self.assertEqual(info_data['ai']['elo'], BOT_ELOS['hard'])
+        self.assertEqual(info_data['ai']['botElos'], BOT_ELOS)
         self.assertIn(b'app.js', self.call('/')[1])
         status, host = self.call('/api/rooms', {'name': '房主', 'limit': 1})
         self.assertEqual(status, 200)
