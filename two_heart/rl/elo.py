@@ -110,7 +110,7 @@ def _play_elo_batch(args: tuple, audit: bool = False) -> list[dict]:
                 cards = heuristic_play(
                     env.hands[seat],
                     env.plays,
-                    first=(env.trick_number == 1 and not env.plays),
+                    first=(env.trick_number == 1),
                     hearts_broken=env.hearts_broken,
                     last=(len(env.plays) + 1 == seat_count),
                     seat_count=seat_count,

@@ -16,7 +16,7 @@ from two_heart.logic.computer import (
     pass_cards as computer_pass, play_cards as computer_play, sample_suit_hands, table_cards,
 )
 from two_heart.logic.game import (
-    CLUB_TWO, DECK, SUITS, RuleError, card_rank, card_suit, deal_hands, deck_for_seats,
+    CLUB_TWO, DECK, SUITS, RuleError, card_rank, card_suit, components, deal_hands, deck_for_seats,
     follow_hint, follow_suggestions, trick_result, validate_follow, validate_lead,
 )
 from two_heart.logic.rl_policy import (
@@ -237,6 +237,51 @@ class RulesTests(unittest.TestCase):
         plays[-1]['cards'] = cards('h', 15)
         self.assertEqual(trick_result(plays), (3, 26))
 
+    def test_joker_pair_is_smaller_than_single_joker_on_pair_and_tractor_leads(self):
+        # Following a pair: joker pair still beats suited plays, but pair < loose single joker.
+        plays = [
+            {'seat': 0, 'cards': cards('s', 3, 3)},
+            {'seat': 1, 'cards': cards('s', 4, 5)},
+            {'seat': 2, 'cards': cards('h', 16, 16)},
+        ]
+        self.assertEqual(trick_result(plays), (2, 0))
+
+        # Big joker pair < single small joker even when big joker pair plays later.
+        plays = [
+            {'seat': 0, 'cards': cards('s', 3, 3)},
+            {'seat': 1, 'cards': cards('s', 5) + cards('h', 15)},
+            {'seat': 2, 'cards': cards('h', 16, 16)},
+        ]
+        self.assertEqual(trick_result(plays), (1, 0))
+
+        # Small joker pair < big joker pair.
+        plays = [
+            {'seat': 0, 'cards': cards('s', 3, 3)},
+            {'seat': 1, 'cards': cards('h', 16, 16)},
+            {'seat': 2, 'cards': cards('h', 15, 15)},
+        ]
+        self.assertEqual(trick_result(plays), (1, 0))
+
+        # On a singles throw (no pairs in lead), joker pair does NOT get pair reduction.
+        plays = [
+            {'seat': 0, 'cards': cards('s', 2, 3)},
+            {'seat': 1, 'cards': cards('d', 4) + cards('h', 15)},
+            {'seat': 2, 'cards': cards('h', 16, 16)},
+        ]
+        self.assertEqual(trick_result(plays), (2, 0))
+
+        # On a tractor lead, joker tractor < joker pair < single joker.
+        plays = [
+            {'seat': 0, 'cards': cards('s', 3, 3, 4, 4)},
+            {'seat': 1, 'cards': cards('h', 16, 16) + cards('d', 5, 6)},
+            {'seat': 2, 'cards': cards('h', 15, 15, 16, 16)},
+        ]
+        self.assertEqual(trick_result(plays), (1, 0))
+
+        # Heart joker tractors: ♥AA+小王小王 and 小王小王+大王大王 are single tractor components.
+        self.assertEqual([part.kind for part in components(cards('h', 15, 15, 16, 16))], ['tractor'])
+        self.assertEqual([part.kind for part in components(cards('h', 14, 14, 15, 15))], ['tractor'])
+
     def test_single_beats_pair_and_tractor_even_with_a_discard(self):
         plays = [
             {'seat': 0, 'cards': cards('s', 14, 14)},
@@ -427,7 +472,65 @@ class RulesTests(unittest.TestCase):
             validate_lead(hearts + [CLUB_TWO], hearts, True, True)
         validate_lead(hearts, hearts, False, False)
 
-    def test_failed_throw_reveals_smaller_part_and_retains_other_cards(self):
+    def test_first_trick_forbids_scoring_discards_unless_all_cards_score(self):
+        lead = [CLUB_TWO]
+        sq = cards('s', 12)
+        heart = cards('h', 14)
+        diamond = cards('d', 5)
+        joker = cards('h', 15)
+        mixed_hand = sq + heart + diamond + joker
+
+        with self.assertRaises(RuleError) as ctx:
+            validate_follow(mixed_hand, sq, lead, first=True)
+        self.assertEqual(ctx.exception.code, 'firstTrickPoints')
+        with self.assertRaises(RuleError) as ctx:
+            validate_follow(mixed_hand, heart, lead, first=True)
+        self.assertEqual(ctx.exception.code, 'firstTrickPoints')
+
+        # 0-point discards (including Jokers) are legal on trick 1.
+        validate_follow(mixed_hand, diamond, lead, first=True)
+        validate_follow(mixed_hand, joker, lead, first=True)
+        # Same discard is legal on trick 2+.
+        validate_follow(mixed_hand, sq, lead, first=False)
+
+        # Fallback: hand containing only point cards may still play them on trick 1.
+        all_points = sq + heart
+        validate_follow(all_points, sq, lead, first=True)
+
+        # Hints, candidates, and heuristic AI all respect trick-1 point restriction.
+        self.assertEqual(DECK[follow_hint(mixed_hand, lead, first=True)[0]].score, 0)
+        plays = [{'seat': 0, 'cards': lead}]
+        cands = play_candidates(mixed_hand, plays, first=True, hearts_broken=False)
+        self.assertTrue(all(DECK[c[0]].score == 0 for c in cands))
+        self.assertEqual(len(cands), 2)
+        bot_move = computer_play(
+            mixed_hand, plays, first=True, hearts_broken=False, last=False, level='easy',
+        )
+        self.assertEqual(DECK[bot_move[0]].score, 0)
+
+        # Room.play enforces firstTrickPoints on trick_number == 1.
+        room = Room(
+            'AAAAAA',
+            [
+                Player('甲', hand=[CLUB_TWO] + cards('c', 5)),
+                Player('乙', hand=mixed_hand),
+                Player('丙', hand=cards('c', 6, 7)),
+            ],
+            200,
+            phase='play',
+            round=1,
+            trick_number=1,
+            turn=0,
+        )
+        room.play(0, [CLUB_TWO], room.revision)
+        with self.assertRaises(RuleError) as ctx:
+            room.play(1, sq, room.revision)
+        self.assertEqual(ctx.exception.code, 'firstTrickPoints')
+        room.play(1, diamond, room.revision)
+        room.play(2, cards('c', 6), room.revision)
+        self.assertEqual(room.trick_number, 2)
+
+    def test_failed_throw_hides_challenger_and_retains_other_cards(self):
         throw = cards('s', 3, 3, 4, 4, 6, 6)
         smaller = cards('s', 5, 5)
         room = Room(
@@ -438,7 +541,47 @@ class RulesTests(unittest.TestCase):
         forced = room.plays[0]['cards']
         self.assertEqual(list(map(card_rank, forced)), [6])
         self.assertEqual(set(room.players[0].hand) | set(forced), set(throw))
-        self.assertEqual(room.challenge['shows'], smaller)
+        self.assertEqual(set(room.challenge), {'seat', 'forced', 'penalty'})
+        view_challenge = room.view(0)['challenge']
+        self.assertEqual(set(view_challenge), {'seat', 'forced', 'penalty'})
+        self.assertEqual(view_challenge['seat'], 0)
+        self.assertEqual(view_challenge['forced']['rank'], 6)
+        self.assertEqual(room.players[0].penalty, 0)
+        self.assertEqual(view_challenge['penalty'], 0)
+
+    def test_failed_throw_penalty_does_not_trigger_early_end_or_moon(self):
+        throw = cards('s', 3, 3, 6, 6)
+        smaller = cards('s', 5, 5)
+        room = Room(
+            'AAAAAA',
+            [
+                Player('甲', hand=throw + cards('c', 3), score=47),
+                Player('乙', hand=smaller + cards('d', 4, 5, 6), score=2),
+                Player('丙', hand=cards('h', 2, 3, 4) + cards('c', 7, 8), score=0),
+            ],
+            200,
+            throw_penalty=3,
+            phase='play',
+            round=1,
+            turn=0,
+            trick_number=10,
+        )
+        room.play(0, throw, room.revision)
+        self.assertEqual(room.players[0].penalty, 3)
+        self.assertEqual(room.view(0)['players'][0]['score'], 50)
+        self.assertEqual(room.view(0)['challenge']['penalty'], 3)
+        # Complete this 0-point trick: card points are 49 (not 52), so round must NOT end early.
+        room.play(1, cards('s', 5), room.revision)
+        room.play(2, cards('c', 7), room.revision)
+        self.assertEqual(room.phase, 'play')
+        # Even though score + penalty == 50, card points == 47, so finishing must NOT shoot the moon.
+        room.finish_round()
+        self.assertIsNone(room.shooter)
+        self.assertEqual([player.added for player in room.players], [50, 2, 0])
+        self.assertEqual([player.total for player in room.players], [50, 2, 0])
+        # Starting the next deal clears round penalty.
+        room.start(0, 200)
+        self.assertEqual([player.penalty for player in room.players], [0, 0, 0])
 
     def test_shooting_and_reaching_the_limit(self):
         room = Room(
@@ -778,6 +921,53 @@ class RulesTests(unittest.TestCase):
         while room.phase == 'play':
             room.play(room.turn, room.hint(room.turn), room.revision)
         self.assertEqual(room.view(0)['remaining'], {suit: [] for suit in SUITS})
+
+    def test_tracker_modes_and_void_tracking_with_persistence(self):
+        room = Room(
+            'AAAAAA',
+            [
+                Player('甲', hand=cards('s', 5, 6, 7)),
+                Player('乙', hand=cards('s', 4) + cards('d', 8, 9)),
+                Player('丙', hand=cards('d', 10, 11, 12)),
+            ],
+            200,
+            throw_penalty=3,
+            tracker_mode='off',
+            phase='play',
+            round=1,
+            turn=0,
+            trick_number=2,
+        )
+        view_off = room.view(0)
+        self.assertIsNone(view_off['remaining'])
+        self.assertIsNone(view_off['voids'])
+
+        room.tracker_mode = 'cards'
+        view_cards = room.view(0)
+        self.assertIsNotNone(view_cards['remaining'])
+        self.assertIsNone(view_cards['voids'])
+
+        room.tracker_mode = 'voids'
+        # Lead spade pair; seat 1 has 1 spade + 1 diamond discard (now void in spades);
+        # seat 2 discards 2 diamonds (also void in spades).
+        room.play(0, cards('s', 5, 5) if False else cards('s', 5), room.revision)
+        room.play(1, cards('s', 4), room.revision)
+        self.assertEqual(room.view(0)['voids']['s'], [])
+        room.play(2, cards('d', 10), room.revision)
+        self.assertEqual(room.view(0)['voids']['s'], [2])
+
+        # Next trick: seat 0 leads spades, seat 1 discards diamond -> seat 1 also void in spades immediately.
+        room.play(0, cards('s', 6), room.revision)
+        room.play(1, cards('d', 8), room.revision)
+        self.assertEqual(room.view(0)['voids']['s'], [1, 2])
+
+        # Persistence round-trip keeps throw_penalty, tracker_mode, and player.penalty.
+        room.players[0].penalty = 3
+        restored = Room.from_dict(room.to_dict(now_mono=10.0, now_wall=100.0), now_mono=10.0, now_wall=100.0)
+        self.assertEqual(restored.throw_penalty, 3)
+        self.assertEqual(restored.tracker_mode, 'voids')
+        self.assertEqual(restored.players[0].penalty, 3)
+        self.assertEqual(restored.view(0)['voids']['s'], [1, 2])
 
 
 class OnlineTests(unittest.TestCase):
@@ -1342,6 +1532,115 @@ class OnlineTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
                 th.join(timeout=5)
+
+    def test_room_settings_endpoint_and_validation(self):
+        status, created = self.call('/api/rooms', {'name': '房主'})
+        self.assertEqual(status, 200)
+        code = created['state']['code']
+        host_token = created['token']
+        self.assertEqual(created['state']['throwPenalty'], 0)
+        self.assertEqual(created['state']['trackerMode'], 'cards')
+
+        status, joined = self.call(f'/api/rooms/{code}/join', {'name': '客位'})
+        self.assertEqual(status, 200)
+        guest_token = joined['token']
+
+        # Non-host cannot modify room settings.
+        status, err = self.call(f'/api/rooms/{code}/settings', {'throwPenalty': 3}, token=guest_token)
+        self.assertEqual(status, 403)
+        self.assertEqual(err['code'], 'hostSettings')
+
+        # Invalid values are rejected cleanly.
+        status, err = self.call(f'/api/rooms/{code}/settings', {'throwPenalty': 5}, token=host_token)
+        self.assertEqual(status, 400)
+        self.assertEqual(err['code'], 'invalidThrowPenalty')
+        status, err = self.call(f'/api/rooms/{code}/settings', {'trackerMode': 'invalid'}, token=host_token)
+        self.assertEqual(status, 400)
+        self.assertEqual(err['code'], 'invalidTrackerMode')
+
+        # Host updates settings live in lobby.
+        status, updated = self.call(
+            f'/api/rooms/{code}/settings',
+            {'throwPenalty': 3, 'trackerMode': 'voids'},
+            token=host_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(updated['throwPenalty'], 3)
+        self.assertEqual(updated['trackerMode'], 'voids')
+
+        # Starting match can also apply settings and locks them during play.
+        status, started = self.call(
+            f'/api/rooms/{code}/start',
+            {'limit': 200, 'fill': True, 'throwPenalty': 3, 'trackerMode': 'off'},
+            token=host_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(started['throwPenalty'], 3)
+        self.assertEqual(started['trackerMode'], 'off')
+        self.assertIsNone(started['remaining'])
+        self.assertIsNone(started['voids'])
+
+        status, err = self.call(
+            f'/api/rooms/{code}/settings', {'trackerMode': 'cards'}, token=host_token,
+        )
+        self.assertEqual(status, 409)
+        self.assertEqual(err['code'], 'lobbySettings')
+
+    def test_room_privacy_listing_and_spectator_hands_options(self):
+        # Default creation: listed=True, spectateHands=True.
+        status, pub = self.call('/api/rooms', {'name': '公开房主'})
+        self.assertEqual(status, 200)
+        pub_code = pub['state']['code']
+        pub_token = pub['token']
+        self.assertTrue(pub['state']['listed'])
+        self.assertTrue(pub['state']['spectateHands'])
+        self.assertIsNone(pub['state']['spectatorHands'])
+
+        # Private room with OB hand viewing disabled.
+        status, priv = self.call('/api/rooms', {'name': '私密房主', 'listed': False, 'spectateHands': False})
+        self.assertEqual(status, 200)
+        priv_code = priv['state']['code']
+        priv_token = priv['token']
+        self.assertFalse(priv['state']['listed'])
+        self.assertFalse(priv['state']['spectateHands'])
+
+        # Validation rejects non-bool values.
+        status, err = self.call(f'/api/rooms/{pub_code}/settings', {'listed': 'yes'}, token=pub_token)
+        self.assertEqual((status, err['code']), (400, 'invalidListed'))
+        status, err = self.call(f'/api/rooms/{pub_code}/settings', {'spectateHands': 1}, token=pub_token)
+        self.assertEqual((status, err['code']), (400, 'invalidSpectateHands'))
+
+        # Public lobby listing includes pub_code but hides priv_code.
+        status, listing = self.call('/api/rooms')
+        self.assertEqual(status, 200)
+        listed_codes = {r['code'] for r in listing['rooms']}
+        self.assertIn(pub_code, listed_codes)
+        self.assertNotIn(priv_code, listed_codes)
+
+        # Start both rooms and verify spectator hand visibility.
+        status, pub_started = self.call(f'/api/rooms/{pub_code}/start', {'fill': True}, token=pub_token)
+        self.assertEqual(status, 200)
+        self.assertIsNone(pub_started['spectatorHands'])
+        status, pub_spec = self.call(f'/api/rooms/{pub_code}/spectate')
+        self.assertEqual(status, 200)
+        self.assertIsNotNone(pub_spec['spectatorHands'])
+        self.assertEqual([len(h) for h in pub_spec['spectatorHands']], [35, 35, 35])
+        self.assertEqual(pub_spec['spectatorHands'][0], pub_started['hand'])
+
+        status, _ = self.call(f'/api/rooms/{priv_code}/start', {'fill': True}, token=priv_token)
+        self.assertEqual(status, 200)
+        status, priv_spec = self.call(f'/api/rooms/{priv_code}/spectate')
+        self.assertEqual(status, 200)
+        self.assertFalse(priv_spec['spectateHands'])
+        self.assertIsNone(priv_spec['spectatorHands'])
+
+        # Persistence preserves listed and spectate_hands flags.
+        room_obj = Room('PRIV01', [Player('甲')], 200, listed=False, spectate_hands=False)
+        restored = Room.from_dict(
+            room_obj.to_dict(now_mono=10.0, now_wall=100.0), now_mono=10.0, now_wall=100.0,
+        )
+        self.assertFalse(restored.listed)
+        self.assertFalse(restored.spectate_hands)
 
 
 if __name__ == '__main__':

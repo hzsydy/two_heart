@@ -206,7 +206,12 @@ def heuristic_play_cards(
     suit = card_suit(lead[0])
     if len(lead) == 1:
         suited = [card for card in hand if card_suit(card) == suit]
-        candidates = [[card] for card in (suited or hand)]
+        pool = suited or hand
+        if first and not suited:
+            non_scoring = [card for card in pool if DECK[card].score == 0]
+            if non_scoring:
+                pool = non_scoring
+        candidates = [[card] for card in pool]
     else:
         # Use the same follow planner as human hints, varying which loose cards fill the hand.
         priorities = (
@@ -215,7 +220,7 @@ def heuristic_play_cards(
             lambda card: (-DECK[card].score, -card_rank(card)),
             lambda card: (DECK[card].score, card_rank(card)),
         )
-        candidates = [follow_hint(sorted(hand, key=priority), lead) for priority in priorities]
+        candidates = [follow_hint(sorted(hand, key=priority), lead, first=first) for priority in priorities]
 
     winning = max(strength(play['cards'], suit, lead) for play in plays)
     losing = [cards for cards in candidates if strength(cards, suit, lead) < winning]
@@ -259,6 +264,7 @@ def play_cards(
     received: list[int] | None = None,
     use_rl: bool = True,
     level: str = DEFAULT_BOT_LEVEL,
+    throw_penalty: int = 0,
 ) -> list[int]:
     tricks_list = list(tricks)
     if use_rl and level != 'easy' and seat_count in DECK_SIZE_BY_SEATS:
@@ -278,6 +284,7 @@ def play_cards(
                     pass_offset=pass_offset,
                     passed_cards=passed[1] if passed is not None else None,
                     received_cards=received,
+                    throw_penalty=throw_penalty,
                 )
     return heuristic_play_cards(
         hand, plays, first=first, hearts_broken=hearts_broken, last=last,

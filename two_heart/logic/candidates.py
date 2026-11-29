@@ -435,6 +435,7 @@ def follow_candidates(
     hand: list[int],
     plays: list[dict],
     *,
+    first: bool = False,
     max_candidates: int = 36,
 ) -> list[list[int]]:
     lead = plays[0]['cards']
@@ -444,6 +445,10 @@ def follow_candidates(
 
     if count == 1:
         pool = suited if suited else hand
+        if first and not suited:
+            non_scoring = [c for c in pool if CARD_SCORE_ARR[c] == 0]
+            if non_scoring:
+                pool = non_scoring
         seen_t: set[int] = set()
         out = []
         for c in pool:
@@ -458,6 +463,10 @@ def follow_candidates(
         return _follow_suited_candidates(suited, lead, suit, current_high, max_candidates)
 
     off = [c for c in hand if card_suit(c) != suit]
+    if first:
+        non_scoring = [c for c in off if CARD_SCORE_ARR[c] == 0]
+        if len(non_scoring) >= count - len(suited):
+            off = non_scoring
     return _follow_short_candidates(suited, off, suit, count - len(suited), max_candidates, plays)
 
 
@@ -482,4 +491,4 @@ def play_candidates(
             seat_count=seat_count,
             max_candidates=max_candidates,
         )
-    return follow_candidates(hand, plays, max_candidates=max_candidates)
+    return follow_candidates(hand, plays, first=first, max_candidates=max_candidates)

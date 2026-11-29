@@ -169,17 +169,24 @@ def follow_pattern(
     return shape, [card for rank in picked_ranks for card in groups[rank]]
 
 
-def follow_hint(hand: list[int], lead_cards: list[int]) -> list[int]:
+def follow_hint(hand: list[int], lead_cards: list[int], *, first: bool = False) -> list[int]:
     suit = card_suit(lead_cards[0])
     count = len(lead_cards)
     suited = [card for card in hand if card_suit(card) == suit]
     _, required = follow_pattern(suited, components(lead_cards), count)
     ordered = required + [card for card in suited if card not in required]
-    ordered.extend(card for card in hand if card_suit(card) != suit)
+    off = [card for card in hand if card_suit(card) != suit]
+    if first and len(ordered) < count:
+        safe = [card for card in off if DECK[card].score == 0]
+        if len(ordered) + len(safe) >= count:
+            off = safe
+    ordered.extend(off)
     return ordered[:count]
 
 
-def validate_follow(hand: list[int], cards: list[int], lead_cards: list[int]) -> None:
+def validate_follow(
+    hand: list[int], cards: list[int], lead_cards: list[int], *, first: bool = False,
+) -> None:
     count = len(lead_cards)
     if len(cards) != count:
         raise RuleError('trickCount', f'这一墩需要出 {count} 张牌。', count=count)
@@ -191,6 +198,10 @@ def validate_follow(hand: list[int], cards: list[int], lead_cards: list[int]) ->
     lead = components(lead_cards)
     if follow_pattern(selected, lead, count)[0] != follow_pattern(suited, lead, count)[0]:
         raise RuleError('followPattern', '请优先跟出同花色的拖拉机和对子。')
+    if first and any(DECK[card].score > 0 for card in cards):
+        non_scoring = [card for card in hand if DECK[card].score == 0]
+        if len(non_scoring) >= count:
+            raise RuleError('firstTrickPoints', '首墩不能出分牌（红心或黑桃 Q）。')
 
 
 def validate_lead(
@@ -273,9 +284,12 @@ def strength(
             return (0, (), 0, 0)
         return (1, (0,), -1, card_rank(card))
     if suit != 'h':
-        jokers = [card_rank(card) for card in cards if DECK[card].is_joker]
-        if jokers:
-            return (2, (), 0, max(jokers))
+        joker_cards = [card for card in cards if DECK[card].is_joker]
+        if joker_cards:
+            lead_cards = joker_cards if lead is None else lead
+            shape, _ = follow_pattern(joker_cards, components(lead_cards), len(lead_cards))
+            kind_order, high = _matched_component(rank_groups(joker_cards), shape)
+            return (2, tuple(-x for x in shape), kind_order, high)
     suited = [card for card in cards if card_suit(card) == suit]
     if not suited:
         return (0, (), 0, 0)

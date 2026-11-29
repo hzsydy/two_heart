@@ -18,7 +18,7 @@ from .logic.game import GameError, RuleError, follow_suggestions
 from .logic.rl_policy import get_rl_policy
 from .rooms import (
     ROOM_ALPHABET, ROOM_TTL, Room, RoomError, Rooms, bot_level, compute_computer_move,
-    score_limit, seat_capacity,
+    listed_option, score_limit, seat_capacity, spectate_hands_option, throw_penalty, tracker_mode,
 )
 
 
@@ -133,7 +133,7 @@ class GameServer(ThreadingHTTPServer):
         entries: list[tuple[float, dict]] = []
         for room in rooms:
             with room.cond:
-                if not room.closed:
+                if not room.closed and room.listed:
                     entries.append((room.updated_at, room.summary()))
         entries.sort(key=lambda item: item[0], reverse=True)
         return [summary for _, summary in entries]
@@ -592,8 +592,32 @@ class GameHandler(BaseHTTPRequestHandler):
                 return {'token': player.token, 'state': room.view(len(room.players) - 1)}, code, False
             seat = room.seat_for(self.token())
             if action == 'start':
-                room.start(seat, score_limit(data.get('limit', room.limit)), fill=data.get('fill') is True)
+                raw_penalty = data.get('throwPenalty')
+                raw_tracker = data.get('trackerMode')
+                raw_listed = data.get('listed')
+                raw_spectate_hands = data.get('spectateHands')
+                room.start(
+                    seat,
+                    score_limit(data.get('limit', room.limit)),
+                    fill=data.get('fill') is True,
+                    throw_penalty_value=throw_penalty(raw_penalty) if raw_penalty is not None else None,
+                    tracker_mode_value=tracker_mode(raw_tracker) if raw_tracker is not None else None,
+                    listed_value=listed_option(raw_listed) if raw_listed is not None else None,
+                    spectate_hands_value=spectate_hands_option(raw_spectate_hands) if raw_spectate_hands is not None else None,
+                )
                 should_notify_ai = room.needs_computer()
+            elif action == 'settings':
+                raw_penalty = data.get('throwPenalty')
+                raw_tracker = data.get('trackerMode')
+                raw_listed = data.get('listed')
+                raw_spectate_hands = data.get('spectateHands')
+                room.set_settings(
+                    seat,
+                    throw_penalty_value=throw_penalty(raw_penalty) if raw_penalty is not None else None,
+                    tracker_mode_value=tracker_mode(raw_tracker) if raw_tracker is not None else None,
+                    listed_value=listed_option(raw_listed) if raw_listed is not None else None,
+                    spectate_hands_value=spectate_hands_option(raw_spectate_hands) if raw_spectate_hands is not None else None,
+                )
             elif action == 'capacity':
                 room.set_capacity(seat, seat_capacity(data.get('capacity')))
             elif action == 'addbot':

@@ -154,7 +154,9 @@ def _round_target_reward(added: Sequence[int], seat: int) -> float:
     return (-me + 0.5 * (mean_others - me)) / 52.0
 
 
-def _fast_opp_follow(hand: list[int], plays: list[dict], lead: list[int], suit: str) -> list[int]:
+def _fast_opp_follow(
+    hand: list[int], plays: list[dict], lead: list[int], suit: str, *, first: bool = False,
+) -> list[int]:
     """Fast realistic opponent follow heuristic for 1-trick PIMC rollouts."""
     count = len(lead)
     suited = [c for c in hand if card_suit(c) == suit]
@@ -166,9 +168,14 @@ def _fast_opp_follow(hand: list[int], plays: list[dict], lead: list[int], suit: 
             if losing:
                 return [max(losing, key=lambda c: (CARD_SCORE_ARR[c], CARD_RANK_ARR[c]))]
             return [min(suited, key=lambda c: (CARD_SCORE_ARR[c], CARD_RANK_ARR[c]))]
-        # Void: shed highest point / rank non-joker card
+        # Void: shed highest point / rank non-joker card (no points on trick 1 unless forced)
+        pool = hand
+        if first:
+            non_scoring = [c for c in hand if CARD_SCORE_ARR[c] == 0]
+            if non_scoring:
+                pool = non_scoring
         non_heart = suit != 'h'
-        return [min(hand, key=lambda c: (1 if (non_heart and CARD_JOKER_ARR[c]) else 0, -CARD_SCORE_ARR[c], -CARD_RANK_ARR[c]))]
+        return [min(pool, key=lambda c: (1 if (non_heart and CARD_JOKER_ARR[c]) else 0, -CARD_SCORE_ARR[c], -CARD_RANK_ARR[c]))]
 
     if len(suited) >= count:
         best = None
@@ -302,6 +309,8 @@ def select_play_with_pimc(
     top_k: int = 6,
     prior_weight: float = 0.03,
     return_logits: bool = False,
+    throw_penalty: int = 0,
+    first: bool = False,
 ) -> list[int] | tuple[list[int], Sequence[float] | None]:
     """Combine RL policy prior with exact last-trick / 1-trick PIMC lookahead using V_obs."""
     if use_np and np is not None:
@@ -466,9 +475,9 @@ def select_play_with_pimc(
 
         for world in worlds:
             actual_cand = cand
+            challenged = False
             if is_lead and len(cand_parts) > 1:
                 c_suit = card_suit(cand[0])
-                challenged = False
                 for other in behind_seats:
                     opp_h = world[other]
                     for part in cand_parts:
@@ -484,9 +493,11 @@ def select_play_with_pimc(
             lead_cards = trick_plays[0]['cards']
             l_suit = card_suit(lead_cards[0])
             for other in behind_seats:
-                reply = _fast_opp_follow(world[other], trick_plays, lead_cards, l_suit)
+                reply = _fast_opp_follow(world[other], trick_plays, lead_cards, l_suit, first=first)
                 trick_plays.append({'seat': other, 'cards': reply})
             reward, next_obs = eval_finished_trick(trick_plays, actual_cand, world)
+            if challenged and throw_penalty > 0:
+                reward -= (1.5 * throw_penalty) / 52.0
             estimates[slot] += reward / len(worlds)
             if next_obs is not None:
                 next_observations.append(next_obs)
@@ -808,6 +819,7 @@ class LightweightRLPolicy:
         pass_offset: int = 1,
         passed_cards: Sequence[int] | None = None,
         received_cards: Sequence[int] | None = None,
+        throw_penalty: int = 0,
     ) -> list[int]:
         if not plays and first:
             return [CLUB_TWO]
@@ -890,6 +902,8 @@ class LightweightRLPolicy:
                 unseen_by_suit=unseen_by_suit,
                 use_np=self.use_np,
                 return_logits=True,
+                throw_penalty=throw_penalty,
+                first=first,
             )
         else:
             logits = self._play_scores(obs, act_feats)

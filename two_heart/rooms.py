@@ -24,6 +24,12 @@ ROOM_TTL = 30 * 60
 EXPIRE_INTERVAL = 30.0
 MAX_ROOMS = 256
 MAX_HISTORY = 100
+THROW_PENALTIES = (0, 3)
+DEFAULT_THROW_PENALTY = 0
+TRACKER_MODES = ('off', 'cards', 'voids')
+DEFAULT_TRACKER_MODE = 'cards'
+DEFAULT_LISTED = True
+DEFAULT_SPECTATE_HANDS = True
 
 
 class RoomError(GameError):
@@ -39,6 +45,7 @@ class Player:
     hand: list[int] = field(default_factory=list)
     passed: list[int] | None = None
     score: int = 0
+    penalty: int = 0
     total: int = 0
     added: int = 0
     computer_number: int | None = None
@@ -60,6 +67,7 @@ class Player:
             'hand': list(self.hand),
             'passed': list(self.passed) if self.passed is not None else None,
             'score': self.score,
+            'penalty': self.penalty,
             'total': self.total,
             'added': self.added,
             'computer_number': self.computer_number,
@@ -79,6 +87,7 @@ class Player:
             hand=list(data.get('hand', [])),
             passed=list(data['passed']) if data.get('passed') is not None else None,
             score=int(data.get('score', 0)),
+            penalty=int(data.get('penalty', 0)),
             total=int(data.get('total', 0)),
             added=int(data.get('added', 0)),
             computer_number=computer_number,
@@ -93,6 +102,10 @@ class Room:
     players: list[Player]
     limit: int
     capacity: int = 3
+    throw_penalty: int = DEFAULT_THROW_PENALTY
+    tracker_mode: str = DEFAULT_TRACKER_MODE
+    listed: bool = DEFAULT_LISTED
+    spectate_hands: bool = DEFAULT_SPECTATE_HANDS
     updated_at: float = field(default_factory=time.monotonic)
     last_seen: float = field(default_factory=time.monotonic)
     revision: int = 1
@@ -204,7 +217,40 @@ class Room:
             self.remove_computer()
         self.touch()
 
-    def start(self, seat: int, limit: int, *, fill: bool = False) -> None:
+    def set_settings(
+        self,
+        seat: int,
+        *,
+        throw_penalty_value: int | None = None,
+        tracker_mode_value: str | None = None,
+        listed_value: bool | None = None,
+        spectate_hands_value: bool | None = None,
+    ) -> None:
+        if seat != 0:
+            raise RoomError('hostSettings', '只有房主可以调整规则设置。', 403)
+        if self.phase not in ('lobby', 'match_end'):
+            raise RoomError('lobbySettings', '请在开局前调整规则设置。', 409)
+        if throw_penalty_value is not None:
+            self.throw_penalty = throw_penalty_value
+        if tracker_mode_value is not None:
+            self.tracker_mode = tracker_mode_value
+        if listed_value is not None:
+            self.listed = listed_value
+        if spectate_hands_value is not None:
+            self.spectate_hands = spectate_hands_value
+        self.touch()
+
+    def start(
+        self,
+        seat: int,
+        limit: int,
+        *,
+        fill: bool = False,
+        throw_penalty_value: int | None = None,
+        tracker_mode_value: str | None = None,
+        listed_value: bool | None = None,
+        spectate_hands_value: bool | None = None,
+    ) -> None:
         if seat != 0:
             raise RoomError('hostDeal', '只有房主可以发牌。', 403)
         if self.phase not in ('lobby', 'round_end', 'match_end'):
@@ -220,6 +266,14 @@ class Room:
             self.add_computers(self.capacity, level=fill_level)
         if self.phase in ('lobby', 'match_end'):
             self.limit = limit
+            if throw_penalty_value is not None:
+                self.throw_penalty = throw_penalty_value
+            if tracker_mode_value is not None:
+                self.tracker_mode = tracker_mode_value
+            if listed_value is not None:
+                self.listed = listed_value
+            if spectate_hands_value is not None:
+                self.spectate_hands = spectate_hands_value
             self.round = 0
             self.history.clear()
             self.history_version = self.revision + 1
@@ -237,6 +291,7 @@ class Room:
             player.hand = hand
             player.passed = None
             player.score = 0
+            player.penalty = 0
             player.added = 0
         self.phase = 'pass'
         self.turn = None
@@ -288,8 +343,11 @@ class Room:
                 smaller = smaller_component(self.players[other_seat].hand, suit, part)
                 if smaller:
                     forced = max(cards, key=card_rank)
+                    penalty = self.throw_penalty
+                    if penalty:
+                        self.players[seat].penalty += penalty
                     self.challenge = {
-                        'seat': seat, 'by': other_seat, 'shows': smaller, 'forced': forced,
+                        'seat': seat, 'forced': forced, 'penalty': penalty,
                     }
                     return [forced]
         return cards
@@ -301,7 +359,7 @@ class Room:
         player = self.players[seat]
         self.check_cards(player, cards)
         if self.plays:
-            validate_follow(player.hand, cards, self.plays[0]['cards'])
+            validate_follow(player.hand, cards, self.plays[0]['cards'], first=self.trick_number == 1)
         else:
             validate_lead(player.hand, cards, self.trick_number == 1, self.hearts_broken)
             self.challenge = None
@@ -336,9 +394,9 @@ class Room:
         )
         for seat, player in enumerate(self.players):
             if self.shooter is None:
-                player.added = player.score
+                player.added = player.score + player.penalty
             else:
-                player.added = 0 if seat == self.shooter else 52
+                player.added = (0 if seat == self.shooter else 52) + player.penalty
             player.total += player.added
             player.hand = []
             player.autoplay = False
@@ -388,6 +446,7 @@ class Room:
                     'pass_offset': self.pass_offset,
                     'received': list(source.passed) if source and source.passed else None,
                     'level': level,
+                    'throw_penalty': self.throw_penalty,
                 },
             }
         return None
@@ -428,7 +487,7 @@ class Room:
             return []
         hand = self.players[seat].hand
         if self.plays:
-            return follow_hint(hand, self.plays[0]['cards'])
+            return follow_hint(hand, self.plays[0]['cards'], first=self.trick_number == 1)
         if not self.hearts_broken:
             return [next((card for card in hand if card_suit(card) != 'h'), hand[0])]
         return hand[:1]
@@ -442,12 +501,30 @@ class Room:
             ranks.sort()
         return remaining
 
+    def void_seats(self) -> dict[str, list[int]]:
+        voids = {suit: set() for suit in SUITS}
+        round_tricks = [trick['plays'] for trick in self.history if trick['round'] == self.round]
+        if self.plays:
+            round_tricks.append(self.plays)
+        for plays in round_tricks:
+            if len(plays) < 2:
+                continue
+            lead_suit = card_suit(plays[0]['cards'][0])
+            for play in plays[1:]:
+                if any(card_suit(card) != lead_suit for card in play['cards']):
+                    voids[lead_suit].add(play['seat'])
+        return {suit: sorted(voids[suit]) for suit in SUITS}
+
     def summary(self) -> dict:
         return {
             'code': self.code,
             'phase': self.phase,
             'round': self.round,
             'capacity': self.capacity,
+            'throwPenalty': self.throw_penalty,
+            'trackerMode': self.tracker_mode,
+            'listed': self.listed,
+            'spectateHands': self.spectate_hands,
             'playerCount': len(self.players),
             'humanCount': sum(not player.computer for player in self.players),
             'players': [
@@ -472,6 +549,8 @@ class Room:
             'code': self.code, 'revision': self.revision, 'turnRevision': self.turn_revision,
             'phase': self.phase, 'you': seat, 'spectator': seat is None,
             'capacity': self.capacity, 'limit': self.limit, 'round': self.round,
+            'throwPenalty': self.throw_penalty, 'trackerMode': self.tracker_mode,
+            'listed': self.listed, 'spectateHands': self.spectate_hands,
             'passOffset': self.pass_offset,
             'trickNumber': self.trick_number, 'turn': self.turn,
             'historyVersion': self.history_version,
@@ -479,7 +558,8 @@ class Room:
             'players': [
                 {
                     'name': other.name, 'count': len(other.hand), 'passed': other.passed is not None,
-                    'score': other.score, 'total': other.total, 'added': other.added,
+                    'score': other.score + other.penalty,
+                    'total': other.total, 'added': other.added,
                     'computer': other.computer, 'computerNumber': other.computer_number,
                     'botLevel': other.bot_level,
                     'autoplay': other.autoplay,
@@ -487,9 +567,15 @@ class Room:
                 for other in self.players
             ],
             'hand': cards_view(player.hand) if player is not None else [],
+            'spectatorHands': (
+                [cards_view(other.hand) for other in self.players]
+                if (seat is None and self.spectate_hands and self.phase in ('pass', 'play'))
+                else None
+            ),
             'hint': self.hint(seat) if seat is not None else [],
             'passed': player.passed if player is not None else None,
-            'remaining': self.remaining_cards(),
+            'remaining': None if self.tracker_mode == 'off' else self.remaining_cards(),
+            'voids': self.void_seats() if self.tracker_mode == 'voids' else None,
             'receiveFrom': self.receive_from(seat) if player is not None and player.passed is not None else None,
             'received': cards_view(self.players[self.receive_from(seat)].passed)
             if player is not None and player.passed is not None and self.phase == 'play' and self.trick_number == 1
@@ -497,7 +583,9 @@ class Room:
             'plays': plays_view(self.plays),
             'lastTrick': trick_view(last) if last else None,
             'challenge': {
-                **challenge, 'shows': cards_view(challenge['shows']), 'forced': card_view(challenge['forced']),
+                'seat': challenge['seat'],
+                'forced': card_view(challenge['forced']),
+                'penalty': int(challenge.get('penalty', 0)),
             } if challenge else None,
         }
 
@@ -515,6 +603,10 @@ class Room:
             'players': [player.to_dict() for player in self.players],
             'limit': self.limit,
             'capacity': self.capacity,
+            'throw_penalty': self.throw_penalty,
+            'tracker_mode': self.tracker_mode,
+            'listed': self.listed,
+            'spectate_hands': self.spectate_hands,
             'updated_at_wall': now_wall - age,
             'last_seen_wall': now_wall - seen_age,
             'revision': self.revision,
@@ -539,11 +631,21 @@ class Room:
         seen_wall = float(data.get('last_seen_wall', updated_wall))
         age = max(0.0, now_wall - updated_wall)
         seen_age = max(0.0, now_wall - seen_wall)
+        raw_penalty = data.get('throw_penalty', DEFAULT_THROW_PENALTY)
+        penalty = int(raw_penalty) if raw_penalty in THROW_PENALTIES else DEFAULT_THROW_PENALTY
+        raw_tracker = data.get('tracker_mode', DEFAULT_TRACKER_MODE)
+        tracker = raw_tracker if raw_tracker in TRACKER_MODES else DEFAULT_TRACKER_MODE
+        listed_flag = bool(data.get('listed', DEFAULT_LISTED))
+        spectate_hands_flag = bool(data.get('spectate_hands', DEFAULT_SPECTATE_HANDS))
         room = cls(
             code=data['code'],
             players=[Player.from_dict(p) for p in data['players']],
             limit=int(data['limit']),
             capacity=int(data.get('capacity', 3)),
+            throw_penalty=penalty,
+            tracker_mode=tracker,
+            listed=listed_flag,
+            spectate_hands=spectate_hands_flag,
             updated_at=now_mono - age,
             last_seen=now_mono - seen_age,
             revision=int(data.get('revision', 1)),
@@ -596,6 +698,30 @@ def player_name(value: object) -> str:
 def score_limit(value: object) -> int:
     if type(value) is not int or not 1 <= value <= 9999:
         raise RoomError('invalidLimit', '结束分数须为 1 到 9999 的整数。')
+    return value
+
+
+def throw_penalty(value: object) -> int:
+    if type(value) is not int or value not in THROW_PENALTIES:
+        raise RoomError('invalidThrowPenalty', '甩牌惩罚设置无效。')
+    return value
+
+
+def tracker_mode(value: object) -> str:
+    if not isinstance(value, str) or value not in TRACKER_MODES:
+        raise RoomError('invalidTrackerMode', '记牌器设置无效。')
+    return value
+
+
+def listed_option(value: object) -> bool:
+    if type(value) is not bool:
+        raise RoomError('invalidListed', '大厅可见设置无效。')
+    return value
+
+
+def spectate_hands_option(value: object) -> bool:
+    if type(value) is not bool:
+        raise RoomError('invalidSpectateHands', '观战看牌设置无效。')
     return value
 
 
@@ -757,13 +883,21 @@ class Rooms:
 
     def list_public(self) -> list[dict]:
         self.expire()
-        ordered = sorted(self.rooms.values(), key=lambda room: room.updated_at, reverse=True)
+        ordered = sorted(
+            (room for room in self.rooms.values() if room.listed),
+            key=lambda room: room.updated_at,
+            reverse=True,
+        )
         return [room.summary() for room in ordered]
 
     def create(self, data: dict) -> tuple[Room, Player]:
         player = Player(player_name(data.get('name')))
         limit = score_limit(data.get('limit', 200))
         capacity = seat_capacity(data.get('capacity', 3))
+        penalty = throw_penalty(data.get('throwPenalty', DEFAULT_THROW_PENALTY))
+        tracker = tracker_mode(data.get('trackerMode', DEFAULT_TRACKER_MODE))
+        listed_flag = listed_option(data.get('listed', DEFAULT_LISTED))
+        spectate_hands_flag = spectate_hands_option(data.get('spectateHands', DEFAULT_SPECTATE_HANDS))
         self.expire(force=len(self.rooms) >= MAX_ROOMS)
         if len(self.rooms) >= MAX_ROOMS:
             raise RoomError('roomsBusy', '目前房间已满，请稍后再试。', 503)
@@ -771,7 +905,11 @@ class Rooms:
             code = ''.join(secrets.choice(ROOM_ALPHABET) for _ in range(6))
             if code not in self.rooms:
                 break
-        room = Room(code, [player], limit, capacity=capacity)
+        room = Room(
+            code, [player], limit, capacity=capacity,
+            throw_penalty=penalty, tracker_mode=tracker,
+            listed=listed_flag, spectate_hands=spectate_hands_flag,
+        )
         self.rooms[code] = room
         return room, player
 

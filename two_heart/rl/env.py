@@ -147,7 +147,7 @@ class TwoHeartEnv:
         cands = play_candidates(
             self.hands[seat],
             self.plays,
-            first=(self.trick_number == 1 and not self.plays),
+            first=(self.trick_number == 1),
             hearts_broken=self.hearts_broken,
             unseen_by_suit=unseen_by_suit,
             void_count_by_suit=opp_void_count,

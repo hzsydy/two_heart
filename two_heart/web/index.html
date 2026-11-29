@@ -44,6 +44,10 @@
         <form id="entry-form" novalidate>
           <label for="nickname" data-i18n="nickname">你的昵称</label>
           <input id="nickname" name="nickname" placeholder="输入昵称" data-i18n-placeholder="nicknamePlaceholder" maxlength="16" autocomplete="nickname" required>
+          <div id="create-options" class="create-options">
+            <label class="toggle-option"><input type="checkbox" id="create-listed" checked><span data-i18n="roomListed">出现在大厅列表</span></label>
+            <label class="toggle-option"><input type="checkbox" id="create-spectate-hands" checked><span data-i18n="roomSpectateHands">观战可看手牌</span></label>
+          </div>
           <button type="submit" id="create-room" name="entry" value="create" class="button primary wide" data-i18n="create">创建房间</button>
           <div id="entry-divider" class="divider"><span data-i18n="orJoin">或加入已有房间</span></div>
           <label for="room-code" data-i18n="roomCode">房间码</label>
@@ -95,6 +99,7 @@
               <span class="table-suit" aria-hidden="true">♥</span>
               <h2 id="table-title"></h2>
               <p id="table-description"></p>
+              <div id="lobby-rules" class="room-rules" hidden></div>
             </div>
             <div id="trick-center" class="trick" hidden>
               <div class="trick-heading">
@@ -112,6 +117,7 @@
             <div class="panel-heading">
               <h2 id="score-title" data-i18n="score">记分板</h2><span id="limit-label"></span>
             </div>
+            <div id="score-rules" class="room-rules compact" hidden></div>
             <table class="score-table">
               <thead><tr><th scope="col" data-i18n="player">玩家</th><th scope="col" id="round-column">本局</th><th scope="col" data-i18n="total">总分</th></tr></thead>
               <tbody id="scores"></tbody>
@@ -149,6 +155,25 @@
               <label for="score-limit" data-i18n="scoreLimit">结束分数</label>
               <input id="score-limit" type="number" value="200" min="1" max="9999" step="1" required>
             </div>
+            <div id="throw-penalty-field">
+              <label for="throw-penalty" data-i18n="throwPenalty">甩牌失败惩罚</label>
+              <select id="throw-penalty">
+                <option value="0" data-i18n="throwPenaltyNone">不惩罚</option>
+                <option value="3" data-i18n="throwPenaltyThree">罚 3 分</option>
+              </select>
+            </div>
+            <div id="tracker-mode-field">
+              <label for="tracker-mode" data-i18n="trackerMode">记牌器强度</label>
+              <select id="tracker-mode">
+                <option value="off" data-i18n="trackerOff">无记牌</option>
+                <option value="cards" data-i18n="trackerCards">显示记牌器</option>
+                <option value="voids" data-i18n="trackerVoids">记牌器 + 绝门提示</option>
+              </select>
+            </div>
+            <div id="privacy-fields" class="settings-toggles">
+              <label class="toggle-option"><input type="checkbox" id="setting-listed" checked><span data-i18n="roomListed">出现在大厅列表</span></label>
+              <label class="toggle-option"><input type="checkbox" id="setting-spectate-hands" checked><span data-i18n="roomSpectateHands">观战可看手牌</span></label>
+            </div>
             <button class="button primary wide" type="submit" id="start-game">发牌</button>
           </form>
         </aside>
@@ -169,6 +194,12 @@
         </div>
         <div id="hand" class="hand" hidden></div>
         <p id="received" class="received" hidden></p>
+      </section>
+      <section class="spectator-hands-zone" id="spectator-hands-zone" hidden aria-labelledby="spectator-hands-title">
+        <div class="spectator-hands-heading">
+          <h2 id="spectator-hands-title" data-i18n="spectatorHands">各方手牌</h2>
+        </div>
+        <div id="spectator-hands" class="spectator-hands-grid"></div>
       </section>
       <p id="room-error" class="error room-error" role="alert" hidden></p>
     </section>

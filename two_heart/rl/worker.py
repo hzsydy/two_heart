@@ -172,7 +172,7 @@ def rollout_worker_task(args: tuple) -> dict:
                 cards = heuristic_play(
                     env.hands[seat],
                     env.plays,
-                    first=(env.trick_number == 1 and not env.plays),
+                    first=(env.trick_number == 1),
                     hearts_broken=env.hearts_broken,
                     last=(len(env.plays) + 1 == seat_count),
                     seat_count=seat_count,
@@ -294,7 +294,7 @@ def eval_worker_task(args: tuple) -> dict:
                 cards = heuristic_play(
                     env.hands[seat],
                     env.plays,
-                    first=(env.trick_number == 1 and not env.plays),
+                    first=(env.trick_number == 1),
                     hearts_broken=env.hearts_broken,
                     last=(len(env.plays) + 1 == seat_count),
                     seat_count=seat_count,

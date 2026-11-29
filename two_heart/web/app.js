@@ -25,6 +25,7 @@ let entryBusy = false;
 let settingsKey = "";
 let handKey = "";
 let trackerKey = "";
+let spectatorHandsKey = "";
 let selected = new Set();
 let manualTurn;
 let historyVersion = null;
@@ -142,6 +143,7 @@ function renderEntry() {
   byId("entry-heading").textContent = t(code ? "joinTitle" : "entry");
   byId("entry-description").textContent = code ? t("invited", { code }) : t("entryDescription");
   byId("create-room").hidden = Boolean(code);
+  byId("create-options").hidden = Boolean(code);
   byId("entry-divider").hidden = Boolean(code);
   byId("clear-invite").hidden = !code;
   const lastRoom = sessionStorage.getItem("two-heart:last-room");
@@ -338,6 +340,7 @@ function resetRoomSession() {
   settingsKey = "";
   handKey = "";
   trackerKey = "";
+  spectatorHandsKey = "";
   selected = new Set();
   manualTurn = undefined;
   historyVersion = null;
@@ -345,6 +348,7 @@ function resetRoomSession() {
   historyEntries = undefined;
   byId("history-content").replaceChildren();
   byId("tracker-suits").replaceChildren();
+  byId("spectator-hands").replaceChildren();
   inviteCopied = false;
   connectionStatus(true);
   byId("invite-fallback").hidden = true;
@@ -467,6 +471,20 @@ function renderSeats(plays = [], winner = null) {
       roles.push(seat === state.turn ? turn : t("cardCount", { count: player.count }));
     }
     item.append(element("span", "", roles.join(" · ") || t("seated")));
+    if (state.phase === "play" && state.trackerMode === "voids" && state.voids) {
+      const voidSuits = suitOrder.filter((suit) => state.voids[suit]?.includes(seat));
+      if (voidSuits.length) {
+        const badge = element("div", "seat-voids");
+        badge.title = t("seatVoidTitle", { suits: voidSuits.map((suit) => t(suitKeys[suit])).join(" / ") });
+        badge.append(element("span", "seat-void-label", t("seatVoidLabel")));
+        for (const suit of voidSuits) {
+          const sym = element("span", "seat-void-suit", suits[suit]);
+          sym.classList.toggle("tracker-red", suit === "h" || suit === "d");
+          badge.append(sym);
+        }
+        item.append(badge);
+      }
+    }
     const cards = bySeat.get(seat);
     if (cards) {
       const pile = element("div", "play-cards");
@@ -486,12 +504,50 @@ function renderSeats(plays = [], winner = null) {
   byId("seats").replaceChildren(...seats);
 }
 
+function buildRuleTags() {
+  const penalty = state.throwPenalty || 0;
+  const tracker = state.trackerMode || "cards";
+  const listed = state.listed !== false;
+  const spectateHands = state.spectateHands !== false;
+  const trackerKeyMap = {
+    off: "ruleTagTrackerOff",
+    cards: "ruleTagTrackerCards",
+    voids: "ruleTagTrackerVoids",
+  };
+  const penaltyTag = element(
+    "span",
+    `room-rule-tag${penalty ? " accent" : ""}`,
+    t(penalty ? "ruleTagThrowThree" : "ruleTagThrowNone"),
+  );
+  const trackerTag = element(
+    "span",
+    `room-rule-tag${tracker === "voids" ? " accent" : ""}`,
+    t(trackerKeyMap[tracker] || "ruleTagTrackerCards"),
+  );
+  const listedTag = element(
+    "span",
+    `room-rule-tag${listed ? "" : " accent"}`,
+    t(listed ? "ruleTagListed" : "ruleTagPrivate"),
+  );
+  const obTag = element(
+    "span",
+    `room-rule-tag${spectateHands ? "" : " accent"}`,
+    t(spectateHands ? "ruleTagObHandsOn" : "ruleTagObHandsOff"),
+  );
+  return [penaltyTag, trackerTag, listedTag, obTag];
+}
+
 function renderScore() {
   const settled = ["round_end", "match_end"].includes(state.phase);
   const finished = state.phase === "match_end";
   const low = Math.min(...state.players.map((player) => player.total));
   byId("round-column").textContent = t(settled ? "dealAdded" : "dealScore");
   byId("limit-label").textContent = t("endsAt", { limit: state.limit });
+  const scoreRules = byId("score-rules");
+  if (scoreRules) {
+    scoreRules.hidden = state.phase === "lobby";
+    if (!scoreRules.hidden) scoreRules.replaceChildren(...buildRuleTags());
+  }
   const rows = state.players.map((player, seat) => {
     const row = element("tr", seat === state.you ? "mine" : "");
     const name = element("td", "", playerName(player));
@@ -507,11 +563,16 @@ function renderScore() {
 
 function renderTracker() {
   const panel = byId("card-tracker");
-  const visible = ["pass", "play"].includes(state.phase) && Boolean(state.remaining);
+  const mode = state.trackerMode || "cards";
+  const visible = ["pass", "play"].includes(state.phase) && mode !== "off" && Boolean(state.remaining);
   panel.hidden = !visible;
   if (!visible) return;
+  const note = panel.querySelector(".tracker-note");
+  if (note) note.textContent = t(mode === "voids" ? "trackerVoidNote" : "trackerNote");
   const ledSuit = state.phase === "play" ? state.plays[0]?.cards[0]?.suit || "" : "";
-  const key = `${locale}:${ledSuit}:${suitOrder.map((suit) => (state.remaining[suit] || []).join(",")).join("|")}`;
+  const voids = mode === "voids" && state.voids ? state.voids : null;
+  const voidKey = voids ? suitOrder.map((suit) => (voids[suit] || []).join(",")).join("|") : "";
+  const key = `${locale}:${mode}:${ledSuit}:${suitOrder.map((suit) => (state.remaining[suit] || []).join(",")).join("|")}:${voidKey}`;
   if (key === trackerKey) return;
   const container = byId("tracker-suits");
   let total = 0;
@@ -526,7 +587,9 @@ function renderTracker() {
       const head = element("summary", "tracker-suit-head");
       const name = element("span", "tracker-suit-name");
       name.classList.toggle("tracker-red", suit === "h" || suit === "d");
-      head.append(name, element("span", "tracker-suit-count"));
+      const voidLine = element("span", "tracker-suit-voids");
+      voidLine.hidden = true;
+      head.append(name, element("span", "tracker-suit-count"), voidLine);
       item.append(head, element("div", "tracker-cards"));
       container.append(item);
     }
@@ -538,6 +601,20 @@ function renderTracker() {
       document.createTextNode(` ${t(suitKeys[suit])}`),
     );
     item.querySelector(".tracker-suit-count").textContent = t("cardCount", { count });
+    const voidLine = item.querySelector(".tracker-suit-voids");
+    const voidSeats = voids ? (voids[suit] || []) : [];
+    if (voidSeats.length) {
+      const names = voidSeats
+        .map((seat) => state.players[seat])
+        .filter(Boolean)
+        .map(playerName)
+        .join(locale === "zh" ? "、" : ", ");
+      voidLine.textContent = t("trackerVoidPrefix", { names });
+      voidLine.hidden = false;
+    } else {
+      voidLine.textContent = "";
+      voidLine.hidden = true;
+    }
     const cards = item.querySelector(".tracker-cards");
     if (!count) {
       cards.replaceChildren(element("span", "tracker-empty", t("suitExhausted")));
@@ -569,6 +646,10 @@ function renderSettings() {
   const key = `${state.code}:${state.phase}:${state.round}:${state.you}`;
   const limit = byId("score-limit");
   const capacity = byId("seat-capacity");
+  const penaltySelect = byId("throw-penalty");
+  const trackerSelect = byId("tracker-mode");
+  const listedToggle = byId("setting-listed");
+  const spectateHandsToggle = byId("setting-spectate-hands");
   if (key !== settingsKey) {
     limit.value = state.limit;
     settingsKey = key;
@@ -578,8 +659,22 @@ function renderSettings() {
   byId("next-pass").textContent = t("passPreview", {
     number: upcoming, description: passDescription(nextOffset, state.capacity),
   });
-  byId("limit-field").hidden = state.phase === "round_end";
-  limit.disabled = state.phase === "round_end";
+  const canEditMatchRules = state.phase !== "round_end";
+  byId("limit-field").hidden = !canEditMatchRules;
+  limit.disabled = !canEditMatchRules;
+  byId("throw-penalty-field").hidden = !canEditMatchRules;
+  byId("tracker-mode-field").hidden = !canEditMatchRules;
+  byId("privacy-fields").hidden = !canEditMatchRules;
+  penaltySelect.disabled = busy || !canEditMatchRules;
+  trackerSelect.disabled = busy || !canEditMatchRules;
+  listedToggle.disabled = busy || !canEditMatchRules;
+  spectateHandsToggle.disabled = busy || !canEditMatchRules;
+  if (!busy) {
+    penaltySelect.value = String(state.throwPenalty ?? 0);
+    trackerSelect.value = state.trackerMode || "cards";
+    listedToggle.checked = state.listed !== false;
+    spectateHandsToggle.checked = state.spectateHands !== false;
+  }
   const lobby = state.phase === "lobby";
   byId("capacity-field").hidden = !lobby;
   byId("computer-actions").hidden = !lobby;
@@ -616,6 +711,11 @@ function renderTable() {
     byId("table-description").textContent = state.phase === "lobby"
       ? count < state.capacity ? t("openSeats", { count: state.capacity - count }) : t("waitForHost")
       : t("passProgress", { ready: submitted, count });
+    const lobbyRules = byId("lobby-rules");
+    if (lobbyRules) {
+      lobbyRules.hidden = state.phase !== "lobby";
+      if (!lobbyRules.hidden) lobbyRules.replaceChildren(...buildRuleTags());
+    }
     return;
   }
   const finished = state.phase === "match_end";
@@ -640,10 +740,9 @@ function renderTable() {
   const challenge = byId("challenge");
   challenge.hidden = !state.challenge;
   if (state.challenge) {
-    const { seat, by, shows, forced } = state.challenge;
-    challenge.replaceChildren(...localizedParts("throwFailed", {
-      name: playerName(state.players[seat]), challenger: playerName(state.players[by]),
-      shown: inlineCards(shows), forced: inlineCards([forced]),
+    const { seat, forced, penalty = 0 } = state.challenge;
+    challenge.replaceChildren(...localizedParts(penalty > 0 ? "throwFailedPenalty" : "throwFailed", {
+      name: playerName(state.players[seat]), forced: inlineCards([forced]), penalty,
     }));
   }
 }
@@ -816,6 +915,47 @@ function renderRoomActions() {
   if (fallbackLabel) fallbackLabel.textContent = t(spectating ? "spectateLink" : "inviteLink");
 }
 
+function renderSpectatorHands() {
+  const zone = byId("spectator-hands-zone");
+  const visible = Boolean(
+    state.spectator
+    && state.spectateHands
+    && Array.isArray(state.spectatorHands)
+    && ["pass", "play"].includes(state.phase),
+  );
+  zone.hidden = !visible;
+  if (!visible) return;
+  const key = `${locale}:${state.phase}:${state.turn}:${state.spectatorHands.map((h) => h.map((c) => c.id).join(",")).join("|")}`;
+  if (key === spectatorHandsKey) return;
+  const grid = byId("spectator-hands");
+  const panels = state.players.map((player, seat) => {
+    const cards = state.spectatorHands[seat] || [];
+    const cardBox = element("article", `spectator-hand-card${seat === state.turn ? " active" : ""}`);
+    const head = element("div", "spectator-hand-head");
+    const title = element("strong", "", playerName(player));
+    title.title = title.textContent;
+    head.append(title, element("span", "spectator-hand-count", t("cardCount", { count: cards.length })));
+    const body = element("div", "spectator-hand-cards");
+    const groups = new Map();
+    for (const card of cards) {
+      let group = groups.get(card.suit);
+      if (!group) {
+        group = element("div", "spectator-suit-group");
+        groups.set(card.suit, group);
+      }
+      const face = cardFace(card);
+      face.classList.add("small-card", "spectator-card");
+      face.classList.toggle("red", redCard(card));
+      group.append(face);
+    }
+    body.append(...groups.values());
+    cardBox.append(head, body);
+    return cardBox;
+  });
+  grid.replaceChildren(...panels);
+  spectatorHandsKey = key;
+}
+
 function renderRoom() {
   byId("home").hidden = true;
   byId("room").hidden = false;
@@ -829,6 +969,7 @@ function renderRoom() {
   renderSettings();
   renderTable();
   renderHand();
+  renderSpectatorHands();
   renderHandControls();
   refreshHistory();
 }
@@ -943,6 +1084,11 @@ function renderRules() {
       { label: "rulesFollowExOk", cards: [["s", 8], ["s", 8], ["s", 10], ["s", 10]], kind: "ok" },
       { label: "rulesFollowExNo", cards: [["s", 8], ["s", 8], ["s", 5], ["s", 6]], kind: "bad" },
     ]),
+    element("p", "rule-subnote", t("rulesJokerTractorNote")),
+    makeDemoStrip([
+      { label: "rulesJokerTractorBoth", cards: [["h", 15], ["h", 15], ["h", 16], ["h", 16]], kind: "accent" },
+      { label: "rulesJokerTractorAce", cards: [["h", 14], ["h", 14], ["h", 15], ["h", 15]], kind: "accent" },
+    ]),
   );
 
   const ob3 = element("div", "rule-obligation");
@@ -1026,7 +1172,17 @@ function renderRules() {
     makeMiniRow("rulesMiniJokerLead", [["s", 14]], "rulesStepSingle", false),
     makeMiniRow("rulesRoleA", [["h", 16]], "rulesMiniJokerWin", true),
   );
-  miniPairGrid.append(tieCase, jokerCase);
+  const jokerPairCase = element("article", "rule-case rule-case-wide");
+  jokerPairCase.append(
+    element("h4", "", t("rulesMiniJokerPairTitle")),
+    element("div", "rule-case-rows"),
+  );
+  jokerPairCase.lastChild.append(
+    makeMiniRow("rulesRoleLead", [["s", 3], ["s", 3]], "rulesStepPair", false),
+    makeMiniRow("rulesRoleA", [["h", 16], ["h", 16]], "rulesMiniJokerPairSmall", false),
+    makeMiniRow("rulesRoleB", [["s", 5], ["h", 15]], "rulesMiniJokerSingleWin", true),
+  );
+  miniPairGrid.append(tieCase, jokerCase, jokerPairCase);
 
   rankSection.append(stripWrap, ladderWrap, miniPairGrid);
 
@@ -1208,7 +1364,14 @@ byId("entry-form").addEventListener("submit", async (event) => {
       if (token) {
         openRoom(code, token);
       } else {
-        const result = await request(joining ? `/${code}/join` : "", { data: { name } });
+        const data = joining
+          ? { name }
+          : {
+              name,
+              listed: byId("create-listed").checked,
+              spectateHands: byId("create-spectate-hands").checked,
+            };
+        const result = await request(joining ? `/${code}/join` : "", { data });
         sessionStorage.setItem("two-heart:nickname", name);
         openRoom(result.state.code, result.token, result.state);
       }
@@ -1274,16 +1437,35 @@ byId("game-history").addEventListener("toggle", refreshHistory);
 byId("seat-capacity").addEventListener("change", (event) => {
   action("capacity", { capacity: Number(event.target.value) });
 });
+byId("throw-penalty").addEventListener("change", (event) => {
+  action("settings", { throwPenalty: Number(event.target.value) });
+});
+byId("tracker-mode").addEventListener("change", (event) => {
+  action("settings", { trackerMode: event.target.value });
+});
+byId("setting-listed").addEventListener("change", (event) => {
+  action("settings", { listed: event.target.checked });
+});
+byId("setting-spectate-hands").addEventListener("change", (event) => {
+  action("settings", { spectateHands: event.target.checked });
+});
 for (const button of document.querySelectorAll(".bot-add")) {
   button.addEventListener("click", () => action("addbot", { level: button.dataset.botLevel }));
 }
 byId("remove-computer").addEventListener("click", () => action("removebot", {}));
 byId("start-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  action("start", {
+  const payload = {
     limit: state.phase === "round_end" ? state.limit : Number(byId("score-limit").value),
     fill: state.phase === "lobby",
-  });
+  };
+  if (state.phase !== "round_end") {
+    payload.throwPenalty = Number(byId("throw-penalty").value);
+    payload.trackerMode = byId("tracker-mode").value;
+    payload.listed = byId("setting-listed").checked;
+    payload.spectateHands = byId("setting-spectate-hands").checked;
+  }
+  action("start", payload);
 });
 byId("autoplay").addEventListener("click", () => {
   if (!state || state.spectator || state.you === null) return;
